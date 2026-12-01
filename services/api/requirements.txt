@@ -1,0 +1,13 @@
+# 水域安防数字孪生平台 · 算法服务依赖
+#
+# 【版本固定的理由】
+# 部署到英博云容器时，不能依赖「恰好装了什么版本」。
+# pydantic 2.x 与 1.x 的 API 差异很大（model_validate / model_dump），
+# 固定大版本可避免升级即崩。
+
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.27,<1.0
+pydantic>=2.6,<3.0
+
+# 契约校验（CI 用；服务本身不依赖）
+jsonschema>=4.20,<5.0

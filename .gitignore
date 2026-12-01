@@ -45,6 +45,9 @@ result/
 results/
 logs/
 
+# 算法服务的运行时缓存（ID 映射表等，可重建）
+artifacts/
+
 # 例外：场景基线是测试固定输入 + 参考真值，非生成物，需随仓库分发
 !services/target_standardization/output/
 !services/target_standardization/output/scenarios/

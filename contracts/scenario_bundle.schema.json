@@ -1,0 +1,451 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://water-security-platform/contracts/scenario_bundle.schema.json",
+  "title": "ScenarioBundle",
+  "description": "统一场景数据包 —— 后端算法产物 → 前端大屏的唯一契约。\n\n【为什么要有这个契约】\n过去前端在浏览器里重算标准化/对齐/关联三套算法（pipeline.ts），\n与后端 target_standardization / sonar_pipeline 的真实算法完全是两套实现，\n界面上的「已确认/待确认/未关联」因此不可信。\n\n本契约规定：算法全部在后端跑，前端只做展示。\n前后端都从本文件生成类型，契约变更可被 CI 检出。\n\n【坐标系约定】\n所有平面坐标统一为「站心 ENU（米）」：east_m 向东为正，north_m 向北为正，\n原点见 meta.scene.origin。前端再按 scenes.config.v2.ts 的同一公式反算 view_u/view_v\n用于底图定位 —— 转换器必须保证两者永远一致。",
+  "type": "object",
+  "required": ["meta", "scene", "devices", "targets", "tracks", "fused", "association", "events"],
+  "additionalProperties": false,
+  "properties": {
+    "meta": {
+      "$ref": "#/$defs/Meta"
+    },
+    "scene": {
+      "$ref": "#/$defs/Scene"
+    },
+    "devices": {
+      "type": "array",
+      "description": "感知设备清单（水面：雷达/AIS/光电；水下：声纳）",
+      "items": { "$ref": "#/$defs/Device" }
+    },
+    "targets": {
+      "type": "array",
+      "description": "全局目标。id 命名：水面 T00x / 水下 U00x",
+      "items": { "$ref": "#/$defs/Target" }
+    },
+    "tracks": {
+      "type": "array",
+      "description": "各感知源的原始航迹（源点迹）",
+      "items": { "$ref": "#/$defs/SourceTrack" }
+    },
+    "fused": {
+      "type": "array",
+      "description": "多源融合后的统一航迹",
+      "items": { "$ref": "#/$defs/FusedTrack" }
+    },
+    "association": {
+      "$ref": "#/$defs/Association"
+    },
+    "events": {
+      "type": "array",
+      "description": "事件与告警",
+      "items": { "$ref": "#/$defs/Event" }
+    },
+    "quality": {
+      "$ref": "#/$defs/Quality"
+    },
+    "sonar_frame": {
+      "$ref": "#/$defs/SonarFrame"
+    }
+  },
+  "$defs": {
+    "Meta": {
+      "type": "object",
+      "required": ["dataset", "domain", "time_ms", "duration_ms", "source"],
+      "additionalProperties": false,
+      "properties": {
+        "dataset": { "type": "string", "description": "数据集标识，如 mtdsp_0305" },
+        "domain": {
+          "type": "string",
+          "enum": ["surface", "underwater", "mixed"],
+          "description": "本次快照覆盖的域。mixed = 水面+水下合并"
+        },
+        "time_ms": { "type": "integer", "minimum": 0, "description": "回放时刻（数据集内相对时基）" },
+        "duration_ms": { "type": "integer", "minimum": 0, "description": "数据集总时长" },
+        "generated_at": { "type": "string", "description": "生成时刻 ISO8601" },
+        "pipeline_version": { "type": "string", "description": "后端算法版本标识" },
+        "source": {
+          "type": "string",
+          "enum": ["backend", "cache"],
+          "description": "backend=本次实时组装；cache=命中预生成缓存。前端据此显示数据来源徽标"
+        },
+        "stale": {
+          "type": "boolean",
+          "description": "true 表示这是过期快照（后端产物比请求时刻新）"
+        }
+      }
+    },
+
+    "Scene": {
+      "type": "object",
+      "required": ["origin", "duration_ms"],
+      "additionalProperties": false,
+      "properties": {
+        "session_id": { "type": "string" },
+        "origin": {
+          "type": "object",
+          "required": ["lat", "lon"],
+          "additionalProperties": false,
+          "properties": {
+            "lat": { "type": "number" },
+            "lon": { "type": "number" },
+            "height_m": { "type": "number", "default": 0.0 }
+          }
+        },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "data_mode": {
+          "type": "string",
+          "enum": ["field", "simulated", "mixed"],
+          "description": "field=实测；simulated=仿真；mixed=混合"
+        },
+        "coordinate_frame_id": { "type": "string", "description": "如 site_enu_yantai" },
+        "viewport": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "取景参数（可选，前端有默认值）"
+        }
+      }
+    },
+
+    "Device": {
+      "type": "object",
+      "required": ["source_id", "kind", "label"],
+      "additionalProperties": false,
+      "properties": {
+        "source_id": { "type": "string", "description": "设备编号，如 R01 / A01 / E01 / S01" },
+        "kind": {
+          "type": "string",
+          "enum": ["radar", "ais", "eo", "sonar"],
+          "description": "感知类型 —— 决定它参与哪个关联域"
+        },
+        "label": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "offline", "maintenance", "unknown"] },
+        "state_label": { "type": "string" },
+        "view_u": { "type": "number", "minimum": 0, "maximum": 1.2, "description": "底图归一化横坐标" },
+        "view_v": { "type": "number", "minimum": 0, "maximum": 1.2, "description": "底图归一化纵坐标" },
+        "lat": { "type": "number" },
+        "lon": { "type": "number" },
+        "east_m": { "type": "number" },
+        "north_m": { "type": "number" },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "覆盖范围。雷达/光电：radius_m + bearing_deg + angle_deg；声纳：radius_m + 波束节点"
+        }
+      }
+    },
+
+    "Target": {
+      "type": "object",
+      "required": ["global_track_id", "domain", "sources"],
+      "additionalProperties": false,
+      "properties": {
+        "global_track_id": { "type": "string", "description": "全局目标号：水面 T00x / 水下 U00x" },
+        "domain": { "type": "string", "enum": ["surface", "underwater"] },
+        "name": { "type": "string" },
+        "target_type": { "type": "string", "description": "船舶 / 蛙人 / UUV 等" },
+        "mmsi": { "type": ["string", "null"], "description": "AIS MMSI，水下为 null" },
+        "sources": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "参与该目标的感知源编号"
+        },
+        "assoc_state": {
+          "type": "string",
+          "enum": ["confirmed", "pending", "unlinked", "single_source"],
+          "description": "关联状态。single_source = 仅一个源观测到（无可配对对象）"
+        },
+        "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "active_from_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "active_until_ms": { "type": ["integer", "null"], "minimum": 0 },
+        "sprite": { "type": "string", "description": "前端符号贴图名" },
+        "sprite_width_design_px": { "type": "number" },
+        "note": { "type": ["string", "null"], "description": "可信度标注，如「水下域暂用前端合成数据，未接后端算法」" },
+        "data_mode": { "type": "string" },
+        "east_m": { "type": ["number", "null"], "description": "当前时刻东向坐标（米）" },
+        "north_m": { "type": ["number", "null"], "description": "当前时刻北向坐标（米）" },
+        "depth_m": { "type": ["number", "null"], "description": "深度（米，水下为负）" },
+        "speed_mps": { "type": ["number", "null"] },
+        "course_deg": { "type": ["number", "null"], "minimum": 0, "maximum": 360 },
+        "lat": { "type": ["number", "null"] },
+        "lon": { "type": ["number", "null"] },
+        "view_u": { "type": ["number", "null"], "minimum": 0, "maximum": 1.2 },
+        "view_v": { "type": ["number", "null"], "minimum": 0, "maximum": 1.2 },
+        "bearing_deg": { "type": ["number", "null"] },
+        "range_m": { "type": ["number", "null"] },
+        "update_status": { "type": ["string", "null"] }
+      }
+    },
+
+    "Sample": {
+      "type": "object",
+      "required": ["time_ms"],
+      "additionalProperties": false,
+      "description": "单个观测点。\n\n【坐标系一致性】\neast_m/north_m 是权威值（站心 ENU，米）；\nview_u/view_v 由转换器按 scenes.config.v2.ts 同一公式反算，\n保证场景层（按 uv 画图）与数据层（按 ENU 算观测）永远一致。",
+      "properties": {
+        "time_ms": { "type": "integer", "minimum": 0 },
+        "east_m": { "type": ["number", "null"] },
+        "north_m": { "type": ["number", "null"] },
+        "depth_m": { "type": ["number", "null"] },
+        "view_u": { "type": ["number", "null"], "minimum": 0, "maximum": 1.2 },
+        "view_v": { "type": ["number", "null"], "minimum": 0, "maximum": 1.2 },
+        "speed_mps": { "type": ["number", "null"] },
+        "course_deg": { "type": ["number", "null"], "minimum": 0, "maximum": 360 },
+        "lat": { "type": ["number", "null"] },
+        "lon": { "type": ["number", "null"] },
+        "bearing_deg": { "type": ["number", "null"] },
+        "range_m": { "type": ["number", "null"] },
+        "update_status": { "type": ["string", "null"] },
+        "utc": { "type": ["string", "null"] },
+        "kind": { "type": ["string", "null"] },
+        "data_mode": { "type": ["string", "null"] },
+        "cov_xx": { "type": ["number", "null"], "description": "位置协方差 xx（米²）" },
+        "cov_yy": { "type": ["number", "null"], "description": "位置协方差 yy（米²）" },
+        "cov_xy": { "type": ["number", "null"] }
+      }
+    },
+
+    "SourceTrack": {
+      "type": "object",
+      "required": ["global_track_id", "source_id", "samples"],
+      "additionalProperties": false,
+      "description": "单个感知源对某个目标的观测序列（源点迹）。",
+      "properties": {
+        "global_track_id": { "type": "string" },
+        "source_id": { "type": "string" },
+        "local_track_id": {
+          "type": ["string", "null"],
+          "description": "后端原始航迹号，如 radar:413203610 / radar_reconstructed:R21"
+        },
+        "samples": { "type": "array", "items": { "$ref": "#/$defs/Sample" } }
+      }
+    },
+
+    "FusedTrack": {
+      "type": "object",
+      "required": ["global_track_id", "domain", "samples"],
+      "additionalProperties": false,
+      "description": "融合航迹。\n\n【来源】\n水面：CWF（协方差加权融合）或后端主目标航迹；\n水下：InformationFusionN（N 路信息形式加和）。",
+      "properties": {
+        "global_track_id": { "type": "string" },
+        "domain": { "type": "string", "enum": ["surface", "underwater"] },
+        "samples": { "type": "array", "items": { "$ref": "#/$defs/Sample" } },
+        "n_sources": { "type": "integer", "minimum": 0, "description": "参与融合的源数量" },
+        "sources": { "type": "array", "items": { "type": "string" } },
+        "fusion_mode": {
+          "type": "string",
+          "description": "融合模式：BOTH_MEASURED / A_ONLY / B_ONLY / BOTH_PREDICTED / N_MEASURED / SINGLE_SONAR_X / NONE"
+        },
+        "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+      }
+    },
+
+    "Candidate": {
+      "type": "object",
+      "required": ["a", "b", "state", "domain"],
+      "additionalProperties": false,
+      "description": "一个候选配对。\n\n【三态语义 —— 必须与后端一致】\nconfirmed  = Hungarian 指派成功且过门限（已确认）\npending    = 过了门限但未被指派选中 —— 算法建议可能是同一目标，需人工确认\nunlinked  = 门限/重叠/偏差明确不通过（未关联）",
+      "properties": {
+        "a": { "$ref": "#/$defs/CandidateSide" },
+        "b": { "$ref": "#/$defs/CandidateSide" },
+        "dist": { "type": ["number", "null"], "description": "空间残差（米）。后端取重叠段中位值" },
+        "dt": { "type": ["number", "null"], "description": "时间残差（毫秒）" },
+        "cost": { "type": ["number", "null"], "minimum": 0, "maximum": 1, "description": "综合代价，越小越像同一目标" },
+        "state": { "type": "string", "enum": ["confirmed", "pending", "unlinked"] },
+        "global_id": { "type": ["string", "null"], "description": "归属的全局目标号" },
+        "domain": { "type": "string", "enum": ["surface", "underwater"] },
+        "reject_reason": {
+          "type": ["string", "null"],
+          "description": "未关联原因（后端原文，如 median 2408.8m > gate 200.0m）"
+        },
+        "confidence": { "type": ["string", "null"], "enum": ["high", "low", null] },
+        "overlap": { "type": ["integer", "null"], "description": "重叠段样本数" },
+        "course_diff_deg": { "type": ["number", "null"] },
+        "speed_diff_mps": { "type": ["number", "null"] }
+      }
+    },
+
+    "CandidateSide": {
+      "type": "object",
+      "required": ["source_id", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "source_id": { "type": "string", "description": "设备编号，如 R01" },
+        "kind": { "type": "string", "enum": ["radar", "ais", "eo", "sonar"] },
+        "track_id": { "type": ["string", "null"], "description": "后端原始航迹号" }
+      }
+    },
+
+    "Cluster": {
+      "type": "object",
+      "required": ["global_id", "members", "mean_cost", "state"],
+      "additionalProperties": false,
+      "description": "水下 N 元关联簇 —— 多个声纳联合观测到同一水下目标。\n\n与水面「两两配对」的本质区别：水面是异构三源两两连线，\n水下是同构多声纳聚成一簇，每簇每个声纳恰好一条航迹。",
+      "properties": {
+        "global_id": { "type": "string" },
+        "members": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["source_id"],
+            "additionalProperties": false,
+            "properties": {
+              "source_id": { "type": "string" },
+              "track_id": { "type": ["string", "null"] }
+            }
+          }
+        },
+        "pair_costs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["a", "b", "cost"],
+            "additionalProperties": false,
+            "properties": {
+              "a": { "type": "string" },
+              "b": { "type": "string" },
+              "cost": { "type": "number" }
+            }
+          }
+        },
+        "mean_cost": { "type": "number", "description": "簇内两两代价均值" },
+        "pass_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "过门限配对占比" },
+        "gate_pass": { "type": ["boolean", "null"] },
+        "state": { "type": "string", "enum": ["confirmed", "pending", "unlinked"] }
+      }
+    },
+
+    "AssocDomainResult": {
+      "type": "object",
+      "required": ["counts"],
+      "additionalProperties": false,
+      "properties": {
+        "has_data": { "type": "boolean" },
+        "candidates": { "type": "array", "items": { "$ref": "#/$defs/Candidate" } },
+        "clusters": { "type": "array", "items": { "$ref": "#/$defs/Cluster" } },
+        "counts": { "$ref": "#/$defs/AssocCounts" },
+        "unlinked": {
+          "type": "array",
+          "description": "未参与任何配对的源航迹",
+          "items": {
+            "type": "object",
+            "required": ["source_id"],
+            "additionalProperties": false,
+            "properties": {
+              "source_id": { "type": "string" },
+              "kind": { "type": "string" },
+              "label": { "type": "string" },
+              "count": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "gates": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "后端实测门限（雷达-AIS 200m / 光电-AIS 300m / 雷达-光电 600m）与偏差修正常量"
+        }
+      }
+    },
+
+    "AssocCounts": {
+      "type": "object",
+      "required": ["confirmed", "pending", "unlinked"],
+      "additionalProperties": false,
+      "properties": {
+        "confirmed": { "type": "integer", "minimum": 0 },
+        "pending": { "type": "integer", "minimum": 0 },
+        "unlinked": { "type": "integer", "minimum": 0 }
+      }
+    },
+
+    "Association": {
+      "type": "object",
+      "required": ["surface", "underwater"],
+      "additionalProperties": false,
+      "description": "两个关联域的结果。跨域配对被禁止 —— 声纳看不见水面船，雷达看不见水下蛙人。",
+      "properties": {
+        "surface": { "$ref": "#/$defs/AssocDomainResult" },
+        "underwater": { "$ref": "#/$defs/AssocDomainResult" }
+      }
+    },
+
+    "Event": {
+      "type": "object",
+      "required": ["event_id", "time_ms", "level", "title"],
+      "additionalProperties": false,
+      "properties": {
+        "event_id": { "type": "string" },
+        "time_ms": { "type": "integer", "minimum": 0 },
+        "level": { "type": "string", "enum": ["info", "warning", "critical"] },
+        "category": {
+          "type": "string",
+          "enum": ["association", "quality", "anomaly", "kinematics", "system"],
+          "description": "事件类别，便于前端筛选"
+        },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "target_id": { "type": ["string", "null"] },
+        "domain": { "type": "string", "enum": ["surface", "underwater", "system"] },
+        "source_ids": { "type": "array", "items": { "type": "string" } },
+        "data_mode": { "type": "string" },
+        "acknowledged": { "type": "boolean", "default": false }
+      }
+    },
+
+    "Quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "数据质量指标。直接映射后端 alignment_quality.json / sonar_pipeline 评估产物。",
+      "properties": {
+        "level": { "type": "string", "enum": ["ok", "warning", "critical"] },
+        "by_source": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source_id"],
+            "additionalProperties": false,
+            "properties": {
+              "source_id": { "type": "string" },
+              "pass_rate": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+              "level": { "type": "string", "enum": ["ok", "warning", "critical"] },
+              "missing_requirements": { "type": "array", "items": { "type": "string" } },
+              "spatial": { "type": "object", "additionalProperties": true },
+              "temporal": { "type": "object", "additionalProperties": true }
+            }
+          }
+        },
+        "metrics": { "type": "object", "additionalProperties": true, "description": "关联 P/R/F1、RMSE、NEES 等" }
+      }
+    },
+
+    "SonarFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "声纳图像帧（目标识别模块输入）。",
+      "properties": {
+        "frame_id": { "type": "string" },
+        "time_ms": { "type": "integer", "minimum": 0 },
+        "image_url": { "type": "string" },
+        "width_px": { "type": "integer", "minimum": 0 },
+        "height_px": { "type": "integer", "minimum": 0 },
+        "data_mode": { "type": "string" },
+        "is_real_sonar": { "type": "boolean" },
+        "detections": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["target_id"],
+            "additionalProperties": false,
+            "properties": {
+              "target_id": { "type": "string" },
+              "bbox_xywh": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+              "label": { "type": "string" },
+              "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

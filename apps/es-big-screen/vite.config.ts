@@ -57,6 +57,24 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 3006,
+      /**
+       * 算法服务代理（开发期）。
+       *
+       * 【为什么要代理而不是前端直连 8000】
+       * 直连会引入跨域，且生产环境由 nginx 反代 `/api`（同源）。
+       * 开发期用同样的路径形态，前端代码里只写 `/api/xxx`，
+       * 生产环境零改动 —— 避免「开发能用、上线就挂」。
+       *
+       * 【代理目标】
+       * - `API_TARGET` 环境变量可覆盖（英博云上 API 可能不在本机）
+       * - 默认 `http://127.0.0.1:8000`
+       */
+      proxy: {
+        '/api': {
+          target: process.env.API_TARGET || 'http://127.0.0.1:8000',
+          changeOrigin: true,
+        },
+      },
     },
   }
 })
