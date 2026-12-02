@@ -530,7 +530,14 @@ const activeDeviceLinks = computed(() => {
 function sourceTextOf(sources: string[] | undefined): string {
   if (!sources || !sources.length) return '未关联'
   return sources
-    .map((s) => (s === 'A01' ? 'AIS' : s === 'R01' ? '雷达' : s === 'S01' ? '声纳' : s === 'E01' ? '光电' : s))
+    .map((s) => {
+      if (s === 'A01') return 'AIS'
+      if (s === 'R01') return '雷达'
+      if (s === 'E01') return '光电'
+      /* 声纳有多个站（S01/S02/S03），按前缀统一成「声纳 S0x」 */
+      if (/^S\d+$/.test(s)) return `声纳 ${s}`
+      return s
+    })
     .join(' + ')
 }
 

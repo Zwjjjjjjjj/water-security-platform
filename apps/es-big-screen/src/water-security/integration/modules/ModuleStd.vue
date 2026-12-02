@@ -195,28 +195,39 @@ function toggleSource(id: string | null) {
             标准化记录（示例）
             <em>{{ active?.sourceId ?? '—' }} · {{ active?.utc ?? '' }}</em>
           </h4>
-          <table class="ws-std-table">
-            <thead>
-              <tr>
-                <th>字段</th>
-                <th>值（示例）</th>
-                <th class="ta-c">校验</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="f in stdRows" :key="f.key">
-                <td class="k">{{ f.key }}</td>
-                <td class="v">{{ f.value }}</td>
-                <td class="ta-c">
-                  <i v-if="f.ok" class="ws-ok">✓</i>
-                  <i v-else class="ws-ng" :title="f.note">✕</i>
-                </td>
-              </tr>
-              <tr v-if="!stdRows.length">
-                <td colspan="3" class="ws-none">暂无记录</td>
-              </tr>
-            </tbody>
-          </table>
+          <!--
+            表格用滚动容器包起来。
+
+            【为什么要多一层】
+            <table> 是表格布局元素，`flex: 1` 对它无效 ——
+            浏览器仍按内容行高撑开，字段一多就顶穿容器、
+            压到下方的 KPI 统计条上（之前看到的重叠）。
+            外面套一个 `overflow: auto` 的 div，表格超出时改为内部滚动。
+          -->
+          <div class="ws-std-tblwrap">
+            <table class="ws-std-table">
+              <thead>
+                <tr>
+                  <th>字段</th>
+                  <th>值（示例）</th>
+                  <th class="ta-c">校验</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="f in stdRows" :key="f.key">
+                  <td class="k">{{ f.key }}</td>
+                  <td class="v">{{ f.value }}</td>
+                  <td class="ta-c">
+                    <i v-if="f.ok" class="ws-ok">✓</i>
+                    <i v-else class="ws-ng" :title="f.note">✕</i>
+                  </td>
+                </tr>
+                <tr v-if="!stdRows.length">
+                  <td colspan="3" class="ws-none">暂无记录</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
 
@@ -469,13 +480,23 @@ function toggleSource(id: string | null) {
   align-items: baseline;
 }
 .ws-std-rech em { font-style: normal; color: #7fa8bd; font-weight: 400; font-size: 12.5px; }
+/**
+ * 表格滚动容器。
+ *
+ * 表格本身是表格布局元素，撑破容器时会压到下方 KPI 条上；
+ * 这里让它在容器内滚动，超出的字段不再外溢。
+ */
+.ws-std-tblwrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
 .ws-std-table {
   width: 100%;
-  /* 撑满右侧列的高度，不再留大片空白 */
-  flex: 1;
   border-collapse: collapse;
   font-size: 14px;
-  line-height: 1.5;
+  /* 行距收紧：大屏上要一屏看全一条记录的字段，不靠滚动 */
+  line-height: 1.2;
   table-layout: fixed;
 }
 .ws-std-table th {
@@ -483,12 +504,12 @@ function toggleSource(id: string | null) {
   color: #dff6ff;
   font-weight: 600;
   font-size: 14px;
-  padding: 7px 10px;
+  padding: 4px 8px;
   background: linear-gradient(180deg, #15628c, #0d4670);
   border-bottom: 1px solid rgba(34, 228, 238, 0.45);
 }
 .ws-std-table th.ta-c, .ws-std-table td.ta-c { text-align: center; }
-.ws-std-table td { padding: 7px 10px; border-bottom: 1px solid rgba(143, 185, 204, 0.12); }
+.ws-std-table td { padding: 2px 8px; border-bottom: 1px solid rgba(143, 185, 204, 0.12); }
 .ws-std-table td.k {
   color: #22e4ee;
   font-family: 'Consolas', 'Courier New', monospace;

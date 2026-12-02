@@ -1,0 +1,15 @@
+{
+  "$schema": "./assoc_state_rules.schema.json",
+  "version": "1.0",
+  "accepted_state": "confirmed",
+  "default_rejected_state": "unlinked",
+  "rejected_rules": [
+    {
+      "priority": 10,
+      "match": "exact",
+      "value": "not_selected_by_hungarian",
+      "state": "pending",
+      "note": "过门限但未被 Hungarian 选中：算法建议配对，需人工确认"
+    }
+  ]
+}

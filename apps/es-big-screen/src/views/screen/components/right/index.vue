@@ -23,8 +23,22 @@
             <span class="credibility-desc">{{ credibilityDesc }}</span>
           </div>
           <div class="detail-actions">
-            <button class="ws-button" data-action="locate" @click="store.follow = true"><img src="/water-security/assets/icons/location.svg" alt="" />定位目标</button>
-            <button class="ws-button" data-action="track" @click="store.layers.fused_tracks = true"><img src="/water-security/assets/icons/track.svg" alt="" />查看轨迹</button>
+            <button
+              class="ws-button"
+              data-action="locate"
+              :class="{ 'is-on': store.follow }"
+              :aria-pressed="store.follow"
+              :title="store.follow ? '正在跟随当前目标，再次点击取消跟随' : '让视图跟随当前目标'"
+              @click="toggleFollow"
+            ><img src="/water-security/assets/icons/location.svg" alt="" />{{ store.follow ? '取消跟随' : '定位目标' }}</button>
+            <button
+              class="ws-button"
+              data-action="track"
+              :class="{ 'is-on': trackHighlight }"
+              :aria-pressed="trackHighlight"
+              :title="trackHighlight ? '已高亮当前目标的完整航迹，再次点击取消' : '高亮当前目标的完整航迹'"
+              @click="toggleTrackHighlight"
+            ><img src="/water-security/assets/icons/track.svg" alt="" />{{ trackHighlight ? '隐藏轨迹' : '查看轨迹' }}</button>
           </div>
         </template>
         <div v-else class="empty-state">当前回放时刻没有该目标。</div>
@@ -88,12 +102,78 @@
 </template>
 
 <script setup lang='ts'>
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { useWaterDemo } from '@/water-security/useWaterDemo'
 const { store, snapshot, seek, formatTime } = useWaterDemo()
 const current = computed(() => snapshot.value?.targets?.find((t: any) => t.global_track_id === store.selectedTargetId))
 const lastEvents = computed(() => (snapshot.value?.events || []).slice(-2).reverse())
-const nameMap: Record<string, string> = { R01: '雷达', A01: 'AIS', S01: '声纳', E01: '光电' }
+
+/**
+ * 「查看轨迹」—— 高亮当前选中目标的**完整航迹**。
+ *
+ * 【为什么不能只设 `store.layers.fused_tracks = true`】
+ * 那个开关默认就是 `true`，点了等于没点 —— 这是「查看轨迹没有作用」的原因。
+ * 用户按下这个按钮，期待的是「把当前这条船的航迹单独拎出来看清楚」。
+ *
+ * 【当前做法】
+ * 1. 强制打开「融合航迹」图层（万一被关掉了）；
+ * 2. 置 `trackHighlight` 标记 —— 场景层据此把该目标的航迹
+ *    加粗、高亮、置顶，其余目标的航迹淡出；
+ * 3. 再次点击取消高亮，恢复全量显示。
+ */
+const trackHighlight = computed(() => store.trackHighlightId != null)
+
+function toggleTrackHighlight() {
+  /* 高亮已打开 → 关闭；否则高亮当前选中目标 */
+  store.trackHighlightId = trackHighlight.value ? null : store.selectedTargetId
+  /* 确保两层航迹图层是打开的（用户可能之前关掉了） */
+  store.layers.fused_tracks = true
+  store.layers.source_tracks = true
+}
+
+/** 切换选中目标时，高亮跟随到新目标（而不是留在旧目标上） */
+watch(() => store.selectedTargetId, (id) => {
+  if (store.trackHighlightId != null) store.trackHighlightId = id
+})
+
+/**
+ * 「定位目标」—— 让视图跟随当前选中的目标。
+ *
+ * 【为什么不能只写 `store.follow = true`】
+ * 原来这个按钮就是 `store.follow = true`，但：
+ *   · 若 `store.follow` 本来就是 true（用户在顶部操作条打开过），
+ *     再点这个按钮是 **no-op** —— 什么都不会发生，
+ *     用户以为按钮坏了；
+ *   · 顶部开关打开时，场景内的取景模式由 store 决定，
+ *     但按钮无法保证「此刻镜头确实在这个目标上」。
+ *
+ * 【现在的做法】
+ * 1. 若已在跟随 → 关闭跟随（按钮变成可切换的「取消跟随」）；
+ * 2. 若未在跟随 → 打开跟随；场景层监听 `props.follow` 变化后
+ *    会立即按当前目标重新取景，镜头立刻跟过去。
+ *
+ * 场景层已实现「切换目标时视图跟上去」，
+ * 因此打开跟随后，用户再点别的目标，镜头会自动切过去。
+ */
+function toggleFollow() {
+  store.follow = !store.follow
+}
+/**
+ * 感知来源编号 → 中文名。
+ *
+ * 【为什么声纳要按前缀处理】
+ * 水下有**三个**独立声纳站（S01 / S02 / S03），
+ * 写死 `S01: '声纳'` 会让 S02 / S03 原样露出英文编号，
+ * 且三个站会被显示成同一个名字。
+ * 这里按前缀匹配，输出「声纳 S01 / 声纳 S02 / 声纳 S03」。
+ */
+const nameMap: Record<string, string> = { R01: '雷达', A01: 'AIS', E01: '光电' }
+
+function sourceName(id: string): string {
+  if (nameMap[id]) return nameMap[id]
+  if (/^S\d+$/.test(id)) return `声纳 ${id}`
+  return id
+}
 
 /**
  * 三类传感器的状态摘要。
@@ -143,7 +223,7 @@ const sensorStatus = computed(() => {
     },
   ]
 })
-function sourceLabel(t: any) { return (t.sources || []).map((s: string) => nameMap[s] || s).join('、') }
+function sourceLabel(t: any) { return (t.sources || []).map((s: string) => sourceName(s)).join('、') }
 function fmtLatLon(t: any) {
   const lat = t.lat ?? t.latitude_deg
   const lon = t.lon ?? t.longitude_deg
@@ -197,7 +277,7 @@ const credibility = computed(() => {
     return { label: '多源融合', desc: `雷达与 AIS 交叉验证，观测更新于 ${t.utc || '—'}`, cls: 'is-fused' }
   }
   if (sources.length === 1) {
-    return { label: '单源实测', desc: `仅 ${nameMap[sources[0]] || sources[0]} 单源观测，观测更新于 ${t.utc || '—'}`, cls: 'is-single' }
+    return { label: '单源实测', desc: `仅 ${sourceName(sources[0])} 单源观测，观测更新于 ${t.utc || '—'}`, cls: 'is-single' }
   }
   return { label: '状态未知', desc: '未标注观测来源', cls: 'is-unknown' }
 })

@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "水下 N 元关联参数",
+  "description": "多声纳（同一物理量、同一坐标系）聚成 N 元簇的算法参数。坐标单位为米（统一 ENU），时间单位为秒。",
+  "type": "object",
+  "required": [
+    "version",
+    "anchor_sensor_id",
+    "max_time_gap_s",
+    "position_gate_m",
+    "velocity_gate_mps",
+    "heading_gate_deg",
+    "position_threshold_m",
+    "cluster_confirm_cost",
+    "cluster_pending_cost"
+  ],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "string" },
+    "note": { "type": "string" },
+
+    "anchor_sensor_id": {
+      "type": "string",
+      "description": "簇搜索的锚点声纳（其航迹为 N 元组的起点）"
+    },
+    "max_time_gap_s": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "时间对齐窗（秒）"
+    },
+    "position_gate_m": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "位置门限（米）"
+    },
+    "velocity_gate_mps": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "速度门限（米/秒）"
+    },
+    "heading_gate_deg": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "航向门限（度）"
+    },
+    "mahalanobis_gate_threshold": { "type": "number", "exclusiveMinimum": 0 },
+    "min_temporal_overlap_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+    "min_gate_pass_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+    "association_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+
+    "position_threshold_m": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "位置代价归一化尺度（米）"
+    },
+    "velocity_threshold_mps": { "type": "number", "exclusiveMinimum": 0 },
+    "heading_threshold_deg": { "type": "number", "exclusiveMinimum": 0 },
+    "mahalanobis_threshold": { "type": "number", "exclusiveMinimum": 0 },
+
+    "position_var_m2": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "观测定位方差（m²）—— 用于马氏距离分量"
+    },
+
+    "pair_gate_soft_factor": { "type": "number", "exclusiveMinimum": 0 },
+    "cluster_min_pair_pass_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+    "max_clique_candidates": { "type": "integer", "minimum": 1 },
+
+    "cluster_confirm_cost": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "簇代价低于此值 → confirmed"
+    },
+    "cluster_pending_cost": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "description": "簇代价低于此值（但不低于确认门限）→ pending；否则 unlinked"
+    },
+
+    "cost_weights": {
+      "type": "object",
+      "properties": {
+        "wp": { "type": "number", "minimum": 0 },
+        "wv": { "type": "number", "minimum": 0 },
+        "wh": { "type": "number", "minimum": 0 },
+        "wm": { "type": "number", "minimum": 0 },
+        "wt": { "type": "number", "minimum": 0 }
+      }
+    }
+  }
+}

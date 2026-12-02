@@ -53,6 +53,33 @@ export function getDemoSnapshot(data, time) {
   const duration_ms = scene.duration_ms ?? 302000;
   const data_mode = scene.data_mode ?? 'field';
   const session_id = scene.session_id ?? 'yantai-0305-413203610';
+  /**
+   * 【取景用的「全量内容」】
+   *
+   * 视图取景（尤其斜视水面模式）需要知道**整段数据里所有目标的完整轨迹**，
+   * 而不是「当前时刻已经激活的那几个」。
+   *
+   * 原因：目标按 `active_from_ms` 依次生效 ——
+   *   t=0   ：只有 T001 / T004 生效
+   *   t=13s ：T002 才出现
+   *   t=77s ：T003 才出现
+   * 若取景只按「当前已激活目标」计算包围盒，
+   * 开局视野就只有两个目标那么窄（比例尺掉到 100 米档，画面严重放大），
+   * 要等十几秒目标陆续出现后才会自己恢复 —— 这正是用户反馈的 bug。
+   *
+   * 所以这里额外提供 `all_tracks`：数据集里**每个目标的整条轨迹**，
+   * 与当前时刻无关，取景据此得到稳定且完整的视野。
+   */
+  const all_tracks = data.targets.items.map(t => {
+    const track = data.tracks.items.find(x => x.global_track_id === t.global_track_id);
+    if (!track) return null;
+    return {
+      global_track_id: t.global_track_id,
+      domain: t.domain || 'surface',
+      samples: track.samples.map(p => ({ ...p })),
+    };
+  }).filter(Boolean);
+
   const targets = data.targets.items.filter(t => time_ms >= t.active_from_ms && time_ms <= t.active_until_ms).map(t => {
     const track = data.tracks.items.find(x => x.global_track_id === t.global_track_id);
     return {...t, ...interpolate(track.samples, time_ms), history: historyAt(track.samples, time_ms, t.active_from_ms),
@@ -81,7 +108,7 @@ export function getDemoSnapshot(data, time) {
         .map(p => ({...p}))};
   });
   const frame = data.sonar_frames.frames.filter(f => f.time_ms <= time_ms).at(-1) || data.sonar_frames.frames[0];
-  return {session_id, time_ms, duration_ms, data_mode, targets,
+  return {session_id, time_ms, duration_ms, data_mode, targets, all_tracks,
     origin: scene.origin || { lat: 37.53297, lon: 121.4199 },
     station: { lat: 37.53297, lon: 121.4199 },
     devices: data.devices.items, sonar_frame: frame, events: data.events.items.filter(e => e.time_ms <= time_ms)};

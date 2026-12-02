@@ -138,9 +138,11 @@
       "target_type": "蛙人（演示）",
       "domain": "underwater",
       "sources": [
-        "S01"
+        "S01",
+        "S02",
+        "S03"
       ],
-      "association_status": "single_source",
+      "association_status": "confirmed",
       "active_from_ms": 0,
       "active_until_ms": 302000,
       "sprite": "assets/sprites/diver.png",
@@ -157,9 +159,11 @@
       "target_type": "无人潜航器 UUV（演示）",
       "domain": "underwater",
       "sources": [
-        "S01"
+        "S01",
+        "S02",
+        "S03"
       ],
-      "association_status": "single_source",
+      "association_status": "confirmed",
       "active_from_ms": 0,
       "active_until_ms": 302000,
       "sprite": "assets/sprites/rov_top.png",
@@ -176,9 +180,11 @@
       "target_type": "微型潜航器（演示）",
       "domain": "underwater",
       "sources": [
-        "S01"
+        "S01",
+        "S02",
+        "S03"
       ],
-      "association_status": "single_source",
+      "association_status": "confirmed",
       "active_from_ms": 20000,
       "active_until_ms": 302000,
       "sprite": "assets/sprites/rov_top.png",

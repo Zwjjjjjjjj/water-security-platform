@@ -261,6 +261,10 @@ class Cluster(BaseModel):
     model_config = {"extra": "forbid"}
 
     global_id: str
+    display_id: Optional[str] = Field(
+        default=None,
+        description="展示用全局目标号（如 U001）—— 与 targets[].global_track_id 对齐",
+    )
     members: List[ClusterMember] = Field(min_length=2)
     pair_costs: List[PairCost] = Field(default_factory=list)
     mean_cost: float
@@ -396,6 +400,28 @@ class SonarFrame(BaseModel):
     detections: List[Detection] = Field(default_factory=list)
 
 
+class TimelineKeyframe(BaseModel):
+    """脚本化演示关键帧（选择目标 / 切换页面 / 触发事件）。"""
+
+    model_config = {"extra": "forbid"}
+
+    time_ms: int = Field(ge=0)
+    action: Literal["select_target", "show_event", "set_mode"]
+    target_id: Optional[str] = None
+    event_id: Optional[str] = None
+    mode: Optional[str] = None
+
+
+class Timeline(BaseModel):
+    """演示脚本时间轴。纯展示编排，不参与任何算法。"""
+
+    model_config = {"extra": "forbid"}
+
+    initial_state: Optional[Dict[str, Any]] = None
+    keyframes: List[TimelineKeyframe] = Field(default_factory=list)
+    note: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # 顶层数据包
 # ---------------------------------------------------------------------------
@@ -420,3 +446,7 @@ class ScenarioBundle(BaseModel):
     events: List[Event] = Field(default_factory=list)
     quality: Optional[Quality] = None
     sonar_frame: Optional[SonarFrame] = None
+    #: 声纳图像帧序列（目标识别模块输入）
+    sonar_frames: List[SonarFrame] = Field(default_factory=list)
+    #: 演示脚本时间轴
+    timeline: Optional[Timeline] = None

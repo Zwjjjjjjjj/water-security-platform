@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "数据集偏差标定",
+  "description": "各感知源的方位零点偏差（度）与时基锚点。偏差为正表示观测方位比真值偏大（需绕站心反向旋转补偿）。",
+  "type": "object",
+  "required": ["dataset", "time_base_epoch_s", "bias_deg"],
+  "properties": {
+    "dataset": { "type": "string" },
+    "time_base_epoch_s": {
+      "type": "number",
+      "description": "数据集 t=0 对应的 Unix 时间戳（秒）"
+    },
+    "bias_deg": {
+      "type": "object",
+      "description": "源编号 → 方位偏差（度）。未列出的源按 0 处理。",
+      "additionalProperties": { "type": "number" }
+    },
+    "evidence": {
+      "type": "object",
+      "description": "各源偏差的可补偿性依据（实测记录）",
+      "additionalProperties": { "type": "string" }
+    }
+  }
+}

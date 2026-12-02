@@ -32,9 +32,20 @@
       </div>
     </section>
     <section class="ws-panel layer-panel">
-      <h2 class="ws-panel-title">监视图层</h2>
+      <h2 class="ws-panel-title">监视图层<small>{{ store.mode === 'underwater' ? '水下' : '水面' }}</small></h2>
       <div class="ws-panel-content">
-        <label class="layer-row"><span><img src="/water-security/assets/icons/layers.svg" alt="" />雷达覆盖</span><input id="coverage" v-model="store.layers.coverage" type="checkbox" /></label>
+        <!--
+          【图层名随域变化】
+
+          两个域的图层语义不同，用同一套名字会让人搞不清控制的是什么：
+          · 水面：雷达覆盖 = 雷达扫描扇面/扫描线/距离环；
+                  源点迹 = 雷达 + AIS 的原始点迹；
+                  融合航迹 = 多源关联后的统一航迹。
+          · 水下：声纳覆盖 = 三个声纳站的波束与测向连线；
+                  源点迹 = S01/S02/S03 各自的原始点迹；
+                  融合航迹 = 多站关联后的统一航迹。
+        -->
+        <label class="layer-row"><span><img src="/water-security/assets/icons/layers.svg" alt="" />{{ isUnder ? '声纳覆盖' : '雷达覆盖' }}</span><input id="coverage" v-model="store.layers.coverage" type="checkbox" /></label>
         <label class="layer-row"><span><img src="/water-security/assets/icons/track.svg" alt="" />源点迹</span><input id="source_tracks" v-model="store.layers.source_tracks" type="checkbox" /></label>
         <label class="layer-row"><span><img src="/water-security/assets/icons/water.svg" alt="" />融合航迹</span><input id="fused_tracks" v-model="store.layers.fused_tracks" type="checkbox" /></label>
         <div class="compass-row">
@@ -46,8 +57,11 @@
 </template>
 
 <script setup lang='ts'>
+import { computed } from 'vue'
 import { useWaterDemo } from '@/water-security/useWaterDemo'
 const { store, data, snapshot, error } = useWaterDemo()
+/** 当前是水下监视（决定图层名称与语义） */
+const isUnder = computed(() => store.mode === 'underwater')
 /* 设备类型 → 图标。
  * 光电的类型标记有两种写法：`devices.json` 里是 "eo"，
  * 而旧版数据里曾写成 "camera" —— 两者都指向 camera.svg。 */

@@ -27,6 +27,9 @@ export interface ScenarioBundle {
   events: Event[]
   quality?: Quality
   sonar_frame?: SonarFrame
+  /** 声纳图像帧序列（目标识别模块输入）。当前仅水下演示数据提供。 */
+  sonar_frames?: SonarFrame[]
+  timeline?: Timeline
 }
 
 export interface AssocCounts {
@@ -82,7 +85,10 @@ export interface CandidateSide {
 }
 
 export interface Cluster {
+  /** 簇编号（后端生成，如 UW001） */
   global_id: string
+  /** 展示用全局目标号（如 U001）—— 与 targets[].global_track_id 对齐，便于界面上簇与目标列对应上 */
+  display_id?: string
   members: Record<string, any>[]
   pair_costs?: Record<string, any>[]
   /** 簇内两两代价均值 */
@@ -258,6 +264,20 @@ export interface Target {
   bearing_deg?: number | null
   range_m?: number | null
   update_status?: string | null
+}
+
+export interface Timeline {
+  initial_state?: Record<string, any>
+  keyframes?: TimelineKeyframe[]
+  note?: string
+}
+
+export interface TimelineKeyframe {
+  time_ms: number
+  action: 'select_target' | 'show_event' | 'set_mode'
+  target_id?: string
+  event_id?: string
+  mode?: string
 }
 
 /* ===== 枚举别名 ===== */

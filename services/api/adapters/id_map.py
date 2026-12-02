@@ -148,6 +148,7 @@ def build_id_map(
     backend_tracks_by_id: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     frontend_tracks: Optional[List[Dict[str, Any]]] = None,
     primary: Optional[Dict[str, Any]] = None,
+    fingerprints: Optional[List[Dict[str, Any]]] = None,
 ) -> IdMap:
     """构建 ID 映射表。
 
@@ -163,6 +164,12 @@ def build_id_map(
        （R01/A01/E01）是展示层概念，后端不知道 —— 只能靠点集匹配对上。
     3. **按 MMSI 精确匹配**（兜底）
     4. **按类型顺序分配**（最后兜底）
+
+    【阶段二：指纹从后端注册表读】
+    指纹数据（哪个目标的哪个源有哪些时刻）原先在前端 `tracks.json` 里，
+    阶段二起由 `config/datasets/{dataset}/registry.json` 的
+    `track_fingerprints` 持有 —— 后端不再依赖前端数据目录。
+    `fingerprints` 参数优先；未提供时才回退读 `frontend_tracks`。
     """
     idmap = IdMap(dataset=dataset)
 
@@ -178,19 +185,27 @@ def build_id_map(
 
     primary_owner = build_primary_ownership(primary or {}, mmsi_to_global)
 
-    # --- 点集匹配 ---
+    # --- 指纹 ---
     fe_time_sets: Dict[Tuple[str, str], frozenset] = {}
-    for t in frontend_tracks or []:
-        gid = t.get("global_track_id")
-        for st in t.get("source_tracks", []) or []:
-            sid = st.get("source_id")
-            times = frozenset(
-                s.get("time_ms")
-                for s in (st.get("samples") or [])
-                if s.get("time_ms") is not None
-            )
-            if times:
+    if fingerprints:
+        for fp in fingerprints:
+            gid = fp.get("global_track_id")
+            sid = fp.get("source_id")
+            times = frozenset(fp.get("time_ms") or [])
+            if gid and sid and times:
                 fe_time_sets[(gid, sid)] = times
+    else:
+        for t in frontend_tracks or []:
+            gid = t.get("global_track_id")
+            for st in t.get("source_tracks", []) or []:
+                sid = st.get("source_id")
+                times = frozenset(
+                    s.get("time_ms")
+                    for s in (st.get("samples") or [])
+                    if s.get("time_ms") is not None
+                )
+                if times:
+                    fe_time_sets[(gid, sid)] = times
 
     matched_by_pointset: Dict[str, Tuple[str, str]] = {}
     if backend_tracks_by_id and fe_time_sets:

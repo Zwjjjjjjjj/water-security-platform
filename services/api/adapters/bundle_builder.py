@@ -31,9 +31,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .assoc_rules import get_rules
 from .bias import get_calibration, rotate_enu
 from .coordinates import enu_to_uv
 from .id_map import IdMap, build_id_map, build_primary_ownership
+from .underwater_assoc import (
+    load_config as load_underwater_assoc_config,
+)
+from .underwater_assoc import (
+    run_underwater_association,
+)
 
 # ---------------------------------------------------------------------------
 # 路径约定
@@ -82,6 +89,21 @@ class DatasetPaths:
     def id_map_path(self) -> Path:
         return self.artifacts / "id_map.json"
 
+    @property
+    def config_dataset_dir(self) -> Path:
+        """版本化数据集配置目录（设备/目标/事件注册表、标定）。"""
+        return self.root / "config" / "datasets" / self.name
+
+    @property
+    def config_registry(self) -> Path:
+        """版本化注册表真值路径。"""
+        return self.config_dataset_dir / "registry.json"
+
+    @property
+    def config_calibration(self) -> Path:
+        """版本化标定真值路径。"""
+        return self.config_dataset_dir / "calibration.json"
+
 
 #: 数据集时基（后端 epoch 秒 → 前端相对毫秒）
 #:
@@ -89,7 +111,9 @@ class DatasetPaths:
 #: `scene.json` 的 `coordinate_note` 写明：
 #:   「相对时基 t0=2025-03-05 10:35:38(local)」
 #: 即 epoch 1741170938.0。
-#: 阶段二应改为从 `alignment_quality.json` 的 `site_frame` / 数据集元数据读取。
+#:
+#: 阶段二起，优先从 `config/datasets/{dataset}/calibration.json` 的
+#: `time_base_epoch_s` 读取；这里保留为最后的兜底。
 T0_EPOCH = {
     "mtdsp_0305": 1741170938.0,
 }
@@ -117,6 +141,26 @@ def _read_csv(path: Path) -> List[Dict[str, str]]:
         return list(csv.DictReader(fh))
 
 
+#: 契约 `Sample` 允许的字段（用于裁剪演示数据的冗余键）
+_SAMPLE_KEYS = frozenset(
+    {
+        "time_ms",
+        "east_m",
+        "north_m",
+        "depth_m",
+        "view_u",
+        "view_v",
+        "speed_mps",
+        "course_deg",
+        "lat",
+        "lon",
+        "bearing_deg",
+        "range_m",
+        "update_status",
+    }
+)
+
+
 # ---------------------------------------------------------------------------
 # 读取后端产物
 # ---------------------------------------------------------------------------
@@ -131,7 +175,9 @@ def load_backend_tracks(paths: DatasetPaths) -> Dict[str, List[Dict[str, Any]]]:
     标准化模块的「输入记录数」会翻倍，关联时也会重复配对。
     """
     out: Dict[str, List[Dict[str, Any]]] = {}
-    t0 = T0_EPOCH.get(paths.name, 0.0)
+    # 时基优先取落盘标定文件（阶段二），回退到内置表
+    calib = get_calibration(paths.name)
+    t0 = calib.time_base_epoch_s or T0_EPOCH.get(paths.name, 0.0)
 
     for sensor in ("radar", "ais", "optical", "sonar"):
         d = paths.tracks_dir / sensor
@@ -173,19 +219,21 @@ def load_backend_tracks(paths: DatasetPaths) -> Dict[str, List[Dict[str, Any]]]:
 def load_association(paths: DatasetPaths) -> List[Dict[str, Any]]:
     """读后端关联产物 → 候选对列表（含三态）。
 
-    【三态映射规则 —— 必须由算法负责人确认】
+    【三态映射规则 —— 配置化，见 `config/assoc_state_rules.json`】
 
-    | 前端 state  | 后端判定                                   | 语义                   |
-    |-------------|--------------------------------------------|------------------------|
-    | confirmed   | 在 `*_accepted.csv` 中                      | Hungarian 指派成功     |
-    | pending     | rejected 且 reason=`not_selected_by_hungarian` | 过门限未被选中，需确认 |
-    | unlinked    | rejected 且 reason 为其它值                | 明确不通过             |
+    | 前端 state  | 后端判定                                       | 语义               |
+    |-------------|------------------------------------------------|--------------------|
+    | confirmed   | 在 `*_accepted.csv` 中                          | Hungarian 指派成功 |
+    | pending     | rejected 且 reason=`not_selected_by_hungarian`  | 过门限未被选中，需确认 |
+    | unlinked    | rejected 且 reason 为其它值                    | 明确不通过         |
 
-    好消息：后端 `associate.py:435` 已有 `not_selected_by_hungarian`
-    这个 reason 分支 —— 三态的数据基础已经存在，只是要分流。
+    规则**不再写死在这里**，而是由 `adapters/assoc_rules.py` 读配置后判定：
+    产品口径变了只需要改 JSON，不用改代码、更不用重新部署算法层。
 
-    ⚠️ 规则做成可配置（`config/assoc_state_rules.json`），确认后再固化。
+    后端 `associate.py:435` 已有 `not_selected_by_hungarian` 这个 reason 分支
+    —— 三态的数据基础一直存在，缺的只是可配置的分流。
     """
+    rules = get_rules()
     pairs: List[Dict[str, Any]] = []
     pair_files = {
         "radar_ais": ("radar_ais_accepted.csv", "radar_ais_rejected.csv"),
@@ -201,7 +249,7 @@ def load_association(paths: DatasetPaths) -> List[Dict[str, Any]]:
                     "b": r.get("track_b", ""),
                     "dist": _opt_float(r.get("median_m")),
                     "cost": None,
-                    "state": "confirmed",
+                    "state": rules.state_for_accepted(),
                     "reject_reason": None,
                     "confidence": r.get("confidence"),
                     "overlap": _opt_int(r.get("overlap")),
@@ -211,14 +259,13 @@ def load_association(paths: DatasetPaths) -> List[Dict[str, Any]]:
             )
         for r in _read_csv(paths.assoc_dir / rej_name):
             reason = (r.get("reason") or "").strip()
-            state = "pending" if reason == "not_selected_by_hungarian" else "unlinked"
             pairs.append(
                 {
                     "a": r.get("track_a", ""),
                     "b": r.get("track_b", ""),
                     "dist": _opt_float(r.get("median_m")),
                     "cost": None,
-                    "state": state,
+                    "state": rules.state_for_rejected(reason),
                     "reject_reason": reason or None,
                     "confidence": None,
                     "overlap": _opt_int(r.get("overlap")),
@@ -257,33 +304,259 @@ def load_primary_targets(paths: DatasetPaths) -> Dict[str, Any]:
         return {}
 
 
-def load_frontend_meta(paths: DatasetPaths) -> Dict[str, Any]:
-    """读前端的设备/目标/事件元数据。
+def load_registry(paths: DatasetPaths) -> Dict[str, Any]:
+    """读**后端持有的**展示层注册表（设备 / 目标 / 事件 / 时间轴）。
 
-    【为什么后端要读前端的元数据】
+    【阶段二的变化】
     设备编号（R01/A01/E01）、目标编号（T001/U001）、设备标签与覆盖范围
-    都是**展示层概念**，后端产物里没有。
-    阶段二应把这些移到后端的设备注册表；当前先从前端数据目录读，
-    保证契约组装器与前端现有数据一致。
+    都是**展示层概念**，后端算法产物里没有 —— 但它们也不该由前端持有：
+    前端一旦自己维护一份，就会出现「两边编号对不上」的经典问题。
+
+    现在它们的唯一真值在后端：
+      · `config/datasets/{dataset}/registry.json` —— 版本化真值（入库）
+      · `artifacts/{dataset}/registry.json`      —— 运行时副本
+
+    前端 `public/water-security/data/*.json` 里的同名文件保留下来，
+    但**仅作为 `VITE_USE_API=0` 的离线降级数据**，不再是数据源。
+
+    【为什么还留一层前端静态数据】
+    离线演示（无后端）仍要能跑。降级路径与 API 路径结构完全一致，
+    所以前端适配层可以只处理一种结构。
     """
+    for candidate in (
+        paths.artifacts / "registry.json",
+        paths.config_registry,
+    ):
+        if not candidate.exists():
+            continue
+        try:
+            return json.loads(candidate.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+    return {}
+
+
+def load_underwater_demo(paths: DatasetPaths) -> Dict[str, Any]:
+    """读水下域的**演示数据**（合成航迹 + 声纳图像帧）。
+
+    【为什么水下数据也归后端管】
+    水下域（`sonar_pipeline`）的坐标系尚未解出
+    （`glf_sensor.enu_valid=False`），后端算法**没有**产出真实水下航迹。
+    但界面上的水下目标（U001/U002/U003）与三个声纳站（S01/S02/S03）
+    必须存在，否则「水下监视」页是空的。
+
+    这些数据是**合成的**，但既然它已经是界面的事实，
+    就应该和水面数据一样由后端持有 —— 否则又出现「两边各有一份」的问题。
+    数据集标记为 `data_mode: simulated`，前端据此标注「仿真演示数据」。
+
+    【明确标注，不伪装成实测】
+    `underwater_demo.json` 里的 `note` 字段写明了它的性质，
+    契约里对应目标的 `note` 字段也会带上同样的说明。
+    """
+    for candidate in (
+        paths.artifacts / "underwater_demo.json",
+        paths.config_dataset_dir / "underwater_demo.json",
+    ):
+        if not candidate.exists():
+            continue
+        try:
+            return json.loads(candidate.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+    return {}
+
+
+def load_frontend_meta(paths: DatasetPaths) -> Dict[str, Any]:
+    """读展示层元数据 —— 优先后端注册表，回退前端静态数据。
+
+    【回退的意义】
+    后端注册表缺失（首次部署、配置文件未提交）时，
+    从前端 `public/water-security/data/` 读旧数据，
+    保证服务仍然能起来 —— 而不是整站 503。
+
+    回退路径会在 `meta.source` 上体现出来吗？不会 ——
+    `meta.source` 描述的是「bundle 是缓存还是实时组装」，
+    注册表来源是另一回事，记在 `scene.coordinate_frame_id` 旁边的
+    `registry_source` 字段里。
+    """
+    registry_data = load_registry(paths)
+    if registry_data:
+        meta = registry_data.get("meta") or {}
+        devices = (registry_data.get("devices") or {}).get("items", [])
+        targets = (registry_data.get("targets") or {}).get("items", [])
+        events = (registry_data.get("events") or {}).get("items", [])
+        timeline = registry_data.get("timeline") or {}
+        fingerprints = (registry_data.get("track_fingerprints") or {}).get("items", [])
+        return {
+            "scene": meta,
+            "devices": devices,
+            "targets": targets,
+            "events": events,
+            "timeline": timeline,
+            "tracks": [],
+            "fingerprints": fingerprints,
+            "registry_source": "backend-registry",
+        }
+
     def _read(name: str) -> Dict[str, Any]:
         p = paths.frontend_data / name
         if not p.exists():
             return {}
-        return json.loads(p.read_text(encoding="utf-8"))
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return {}
+
+    fe_tracks = _read("tracks.json").get("items", [])
+    fingerprints = []
+    for tr in fe_tracks:
+        for st in tr.get("source_tracks", []) or []:
+            times = sorted(
+                {
+                    int(s["time_ms"])
+                    for s in st.get("samples") or []
+                    if s.get("time_ms") is not None
+                }
+            )
+            if times:
+                fingerprints.append(
+                    {
+                        "global_track_id": tr["global_track_id"],
+                        "source_id": st["source_id"],
+                        "time_ms": times,
+                    }
+                )
 
     return {
         "scene": _read("scene.json"),
         "devices": _read("devices.json").get("items", []),
         "targets": _read("targets.json").get("items", []),
         "events": _read("events.json").get("items", []),
-        "tracks": _read("tracks.json").get("items", []),
+        "timeline": _read("timeline.json"),
+        "tracks": fe_tracks,
+        "fingerprints": fingerprints,
+        "registry_source": "frontend-fallback",
     }
 
 
 # ---------------------------------------------------------------------------
 # 组装
 # ---------------------------------------------------------------------------
+
+
+def build_fused_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """多源点迹 → 融合航迹。
+
+    【口径 —— 三条规则】
+    1. **同一时刻只留一条**：按 `time_ms` 分桶，桶内多源观测合并成一条。
+       这样融合航迹不会像旧前端数据那样出现「同一时刻两个点」。
+    2. **位置按距离加权**：越靠近站心的观测相对误差越小，权重越高
+       （权重 ∝ 1/(1+d)，d 为距站心距离）。
+    3. **航向按矢量平均**：`atan2(Σsinθ, Σcosθ)`，
+       避免 359° 与 1° 被平均成 180°。
+
+    【深度取均值】
+    水下目标的深度是主要观测量，各声纳观测的深度差异很小（量测误差量级），
+    取均值即可。
+
+    【不做什么】
+    这里**不做滤波、不做卡尔曼平滑** —— 那是算法层的事。
+    本函数只是把已关联的多源观测按统一规则汇总，
+    保证前端拿到的融合航迹口径明确、可复现。
+    """
+    by_target: Dict[str, List[Dict[str, Any]]] = {}
+    for tr in tracks:
+        gid = tr.get("global_track_id")
+        if not gid:
+            continue
+        by_target.setdefault(gid, []).append(tr)
+
+    out: List[Dict[str, Any]] = []
+    for gid, src_tracks in sorted(by_target.items()):
+        # 时间 → 该时刻的所有源观测
+        buckets: Dict[int, List[Dict[str, Any]]] = {}
+        for tr in src_tracks:
+            for s in tr.get("samples") or []:
+                buckets.setdefault(int(s["time_ms"]), []).append(s)
+
+        merged: List[Dict[str, Any]] = []
+        for ms in sorted(buckets):
+            group = buckets[ms]
+            east = north = 0.0
+            wsum = 0.0
+            courses: List[float] = []
+            depths: List[float] = []
+            speeds: List[float] = []
+            lats: List[float] = []
+            lons: List[float] = []
+            for s in group:
+                e = s.get("east_m")
+                n = s.get("north_m")
+                if e is None or n is None:
+                    continue
+                d = math.hypot(float(e), float(n))
+                w = 1.0 / (1.0 + d / 1000.0)
+                east += float(e) * w
+                north += float(n) * w
+                wsum += w
+                c = s.get("course_deg")
+                if c is not None and math.isfinite(float(c)):
+                    courses.append(float(c))
+                dp = s.get("depth_m")
+                if dp is not None and math.isfinite(float(dp)):
+                    depths.append(float(dp))
+                sp = s.get("speed_mps")
+                if sp is not None and math.isfinite(float(sp)):
+                    speeds.append(float(sp))
+                la = s.get("lat")
+                lo = s.get("lon")
+                if la is not None and math.isfinite(float(la)):
+                    lats.append(float(la))
+                if lo is not None and math.isfinite(float(lo)):
+                    lons.append(float(lo))
+
+            if wsum <= 0:
+                continue
+
+            point: Dict[str, Any] = {"time_ms": ms}
+            point["east_m"] = round(east / wsum, 3)
+            point["north_m"] = round(north / wsum, 3)
+            u, v = enu_to_uv(point["east_m"], point["north_m"])
+            point["view_u"] = round(u, 6)
+            point["view_v"] = round(v, 6)
+            if courses:
+                sx = sum(math.sin(math.radians(c)) for c in courses)
+                sy = sum(math.cos(math.radians(c)) for c in courses)
+                point["course_deg"] = round(
+                    (math.degrees(math.atan2(sx, sy)) + 360) % 360, 3
+                )
+            if depths:
+                point["depth_m"] = round(sum(depths) / len(depths), 3)
+            if speeds:
+                point["speed_mps"] = round(sum(speeds) / len(speeds), 3)
+            if lats:
+                point["lat"] = round(sum(lats) / len(lats), 7)
+            if lons:
+                point["lon"] = round(sum(lons) / len(lons), 7)
+            merged.append(point)
+
+        if not merged:
+            continue
+
+        src_ids = sorted({tr.get("source_id", "") for tr in src_tracks})
+        out.append(
+            {
+                "global_track_id": gid,
+                "domain": "underwater" if gid.startswith("U") else "surface",
+                "samples": merged,
+                "n_sources": len(src_ids),
+                "sources": src_ids,
+                "fusion_mode": "N_MEASURED",
+                "confidence": None,
+            }
+        )
+
+    return out
 
 
 def dedupe_source_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -331,11 +604,11 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
     backend_tracks = load_backend_tracks(paths)
     pairs = load_association(paths)
     primary = load_primary_targets(paths)
+    underwater = load_underwater_demo(paths)
 
     devices_list = meta_info["devices"]
     devices = {d["source_id"]: d for d in devices_list}
     targets_list = meta_info["targets"]
-
     # --- ID 映射（优先读缓存）---
     if paths.id_map_path.exists():
         idmap = IdMap.load(paths.id_map_path)
@@ -348,6 +621,7 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
             backend_tracks_by_id=backend_tracks,
             frontend_tracks=meta_info["tracks"],
             primary=primary,
+            fingerprints=meta_info.get("fingerprints"),
         )
         try:
             idmap.save(paths.id_map_path)
@@ -355,6 +629,21 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
             pass  # 缓存写失败不影响主流程
 
     calib = get_calibration(paths.name)
+
+    # --- 水下 N 元关联（阶段二）---
+    #
+    # 【为什么在这里跑】
+    # 水下关联是**算法**，必须在后端跑 —— 前端拿到的必须是结论，
+    # 而不是原始点迹让前端自己配。
+    #
+    # 【耗时】
+    # N 元簇搜索要遍历三声纳两两代价，约 15~20 s。
+    # 所以它**不随 `time_ms` 变**（关联是离线批处理结论），
+    # 由 bundle 缓存兜住 —— 同一个数据集的多次查询只跑一次。
+    uw_res = run_underwater_association(
+        underwater,
+        load_underwater_assoc_config(paths.config_dataset_dir / "underwater_assoc.json"),
+    )
 
     # --- tracks ---
     tracks: List[Dict[str, Any]] = []
@@ -405,6 +694,51 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
 
     tracks = dedupe_source_tracks(tracks)
 
+    # --- 水下域（演示数据） ---
+    #
+    # 【为什么水下单独处理】
+    # 水下目标（U001/U002/U003）由三个声纳站（S01/S02/S03）观测，
+    # 数据来自 `underwater_demo.json`（合成，坐标系未解出，后端算法未接入）。
+    # 它们的源点迹结构与水面**完全一致**（global_track_id + source_id + samples），
+    # 所以直接并入 `tracks` —— 前端适配层无需区分水面/水下。
+    under_targets = (underwater.get("tracks") or {}).get("items", []) or []
+    for tr in under_targets:
+        gid = tr.get("global_track_id")
+        if not gid:
+            continue
+        for st in tr.get("source_tracks") or []:
+            src = st.get("source_id")
+            if not src:
+                continue
+            samples = [
+                {k: v for k, v in s.items() if k in _SAMPLE_KEYS}
+                for s in (st.get("samples") or [])
+            ]
+            if not samples:
+                continue
+            tracks.append(
+                {
+                    "global_track_id": gid,
+                    "source_id": src,
+                    "local_track_id": f"{src}:{gid}",
+                    "samples": samples,
+                }
+            )
+
+    # --- 融合航迹 ---
+    #
+    # 【为什么要后端算融合航迹】
+    # 契约里 `fused[]` 就是「多源融合后的统一航迹」。
+    # 前端旧数据里，每个目标的 `samples` 字段是各源点迹的**拼接**，
+    # 而且是早期导出留下的产物 —— 含重复时刻的雷达 AIS 快照拷贝、
+    # 航向与源点迹不一致等问题。
+    #
+    # 融合航迹由后端统一产出，口径明确：
+    #   · 同一时刻的多源观测取**按距离加权**的均值（近的源更可信）；
+    #   · 航向按**矢量平均**（避免 359°/1° 平均成 180°）；
+    #   · 同一时刻只保留一条记录。
+    fused = build_fused_tracks(tracks)
+
     # --- association ---
     candidates: List[Dict[str, Any]] = []
     for p in pairs:
@@ -444,6 +778,25 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
 
     # --- targets ---
     targets: List[Dict[str, Any]] = []
+    #
+    # 【水下关联状态 —— 阶段二起由后端算法给出】
+    #
+    # 之前这里一律标 `single_source` + 「未接后端算法」，
+    # 因为那时后端确实没跑水下关联。
+    # 现在后端跑 N 元簇关联（`adapters/underwater_assoc.py`），
+    # 结论由**算法**决定，而不是回读真值。
+    #
+    # 【关键：簇的成员是匿名化后的局部航迹】
+    # 算法不知道 `U001` 这个编号，只能证明「S01 的第 2 条航迹、
+    # S02 的第 3 条航迹、S03 的第 3 条航迹是同一个目标」。
+    # 界面上要显示的是**真值编号**（人能读懂），
+    # 所以这里把簇映射回真值，并保留 `cluster_truth` 供核对。
+    uw_cluster_by_truth: Dict[str, Dict[str, Any]] = {}
+    for cl, truth_map in zip(uw_res.clusters, uw_res.cluster_truth):
+        truths = set(v for v in truth_map.values() if v)
+        if len(truths) == 1:
+            uw_cluster_by_truth[next(iter(truths))] = cl
+
     for t in targets_list:
         gid = t["global_track_id"]
         domain = t.get("domain", "surface")
@@ -451,17 +804,17 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
         if not srcs:
             srcs = sorted(t.get("sources", []))
 
-        # 【重要：水下目标本轮不接后端】
-        # 水下域用 sonar_pipeline 产物，但坐标系未解出
-        # （glf_sensor.enu_valid=False），所以阶段一**不接**水下算法。
-        # 此时若沿用前端 targets.json 里的 sources（S01/S02/S03）
-        # 会让界面显示「水下目标已 confirmed」—— 那是**假的**，
-        # 因为后端根本没跑水下关联。
-        # 正确做法：标为 single_source + note，等阶段二接上再改。
         if domain == "underwater":
-            assoc_state = "single_source"
-            srcs = []
-            note = "水下域暂用前端合成数据，未接后端算法"
+            cl = uw_cluster_by_truth.get(gid)
+            if cl:
+                assoc_state = cl["state"]
+                # 簇成员对应的声纳就是该目标实际被观测到的源
+                srcs = sorted({m["source_id"] for m in cl["members"]})
+                note = "水下多声纳 N 元关联（后端算法结论，簇代价 %.4f）" % cl["mean_cost"]
+            else:
+                assoc_state = "single_source"
+                srcs = []
+                note = "水下域未找到覆盖本目标的多声纳簇"
         else:
             assoc_state = "confirmed" if len(srcs) > 1 else "single_source"
             note = None
@@ -527,6 +880,33 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
 
     scene_meta = meta_info["scene"]
     origin = scene_meta.get("origin", {}) or {}
+    rules = get_rules()
+
+    # --- 声纳图像帧（目标识别模块输入） ---
+    sonar_frames: List[Dict[str, Any]] = []
+    for f in (underwater.get("sonar_frames") or {}).get("frames", []) or []:
+        sonar_frames.append(
+            {
+                "frame_id": f.get("frame_id"),
+                "time_ms": f.get("time_ms"),
+                "image_url": f.get("image_url"),
+                "width_px": f.get("width_px"),
+                "height_px": f.get("height_px"),
+                "data_mode": f.get("data_mode") or "synthetic",
+                "is_real_sonar": bool(f.get("is_real_sonar", False)),
+                "detections": f.get("detections") or [],
+            }
+        )
+
+    # --- 演示脚本时间轴 ---
+    timeline_raw = meta_info.get("timeline") or {}
+    timeline: Optional[Dict[str, Any]] = None
+    if timeline_raw:
+        timeline = {
+            "initial_state": timeline_raw.get("initial_state") or {},
+            "keyframes": timeline_raw.get("keyframes") or [],
+            "note": timeline_raw.get("note"),
+        }
 
     return {
         "meta": {
@@ -549,11 +929,12 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
             "duration_ms": scene_meta.get("duration_ms", 302000),
             "data_mode": scene_meta.get("data_mode", "field"),
             "coordinate_frame_id": scene_meta.get("coordinate_frame_id"),
+            "viewport": scene_meta.get("viewport"),
         },
         "devices": devices_out,
         "targets": targets,
         "tracks": tracks,
-        "fused": [],
+        "fused": fused,
         "association": {
             "surface": {
                 "has_data": bool(candidates),
@@ -568,15 +949,21 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
                     "optical_bias_deg": calib.bias_for("optical"),
                     "radar_bias_deg": calib.bias_for("radar"),
                     "bias_correction_applied": True,
+                    "state_rules_version": rules.version,
+                    "calibration_source": calib.source,
+                    "registry_source": meta_info.get("registry_source", "unknown"),
                 },
             },
             "underwater": {
-                "has_data": False,
+                "has_data": bool(uw_res.clusters),
                 "candidates": [],
-                "clusters": [],
-                "counts": {"confirmed": 0, "pending": 0, "unlinked": 0},
-                "unlinked": [],
+                "clusters": uw_res.clusters,
+                "counts": uw_res.counts,
+                "unlinked": uw_res.unlinked,
+                "gates": uw_res.gates,
             },
         },
         "events": events,
+        "sonar_frames": sonar_frames,
+        "timeline": timeline,
     }

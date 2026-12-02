@@ -43,11 +43,19 @@ import json
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 # ---------------------------------------------------------------------------
-# 标定表（阶段二应改为从 artifacts/{dataset}/calibration.json 读取）
+# 标定表 —— 从落盘文件读取
 # ---------------------------------------------------------------------------
+#
+# 【阶段二的变化】
+# 标定不再写死在代码里，而是落在两个位置：
+#   · `config/datasets/{dataset}/calibration.json` —— **版本化的真值源**（入库）
+#   · `artifacts/{dataset}/calibration.json`      —— **运行时副本**（可被标定脚本覆写）
+#
+# 读取优先级：artifacts（运行时，可重标定） → config（版本化真值） → 保守兜底。
+# 这样「重新标定」不需要改代码，而仓库里始终有一份可追溯的真值。
 
 
 @dataclass
@@ -59,39 +67,56 @@ class BiasCalibration:
     bias_deg: Dict[str, float] = field(default_factory=dict)
     #: 每个源的补偿依据（用于审计，不参与计算）
     evidence: Dict[str, str] = field(default_factory=dict)
+    #: 时基（epoch 秒）—— 数据集内相对毫秒的换算原点
+    time_base_epoch_s: float = 0.0
+    #: 标定来源文件路径（审计用）
+    source: str = "builtin"
 
     def bias_for(self, sensor: str) -> float:
         return float(self.bias_deg.get(sensor, 0.0))
 
 
-#: mtdsp_0305（03-05 包）的实测标定
-#:
-#: 光电 +5.28° 证据（`configs/mtdsp_optical.json`）：
-#:   「03-05 包光电中心点方位 13.30° vs 该目标 AIS 极坐标 8.017°，差 +5.28°」
-#: 实测残差：旋转 5.28° → 0.0043 m；5.5° → 14.89 m；5.68° → 27.07 m。
-#:
-#: 雷达 0° 证据（`configs/alignment/alignment_site_yantai_optical.json`）：
-#:   「03-05 包 -2.038°、03-12 包 -1.259°，跨数据集极差 0.779°
-#:     超过 0.5° 判据，说明不是严格常量」
-#: 实测残差：旋转 0° → 0.0039 m；旋转 -2.4° → 187.88 m。
-CALIBRATIONS: Dict[str, BiasCalibration] = {
-    "mtdsp_0305": BiasCalibration(
-        dataset="mtdsp_0305",
-        bias_deg={"optical": 5.28, "radar": 0.0, "ais": 0.0},
-        evidence={
-            "optical": (
-                "恒定设备级方位零点偏差（03-05 +5.681°、03-12 +5.439°，"
-                "跨数据集极差 0.2417° < 0.5° 判据）→ 可全局补偿；"
-                "本数据集实测 +5.28°"
-            ),
-            "radar": (
-                "偏差非恒定（03-05 -2.038°、03-12 -1.259°，极差 0.779° > 0.5° 判据）"
-                "→ 不可全局补偿"
-            ),
-            "ais": "无自身方位零点偏差",
-        },
-    ),
-}
+#: 仓库根目录（services/api/adapters/bias.py → 上溯三级）
+ROOT = Path(__file__).resolve().parents[3]
+
+#: 版本化标定真值目录
+CONFIG_CALIB_DIR = ROOT / "config" / "datasets"
+
+#: 运行时标定副本目录
+ARTIFACT_CALIB_DIR = ROOT / "artifacts"
+
+
+def _calib_candidates(dataset: str) -> List[Path]:
+    """标定文件的查找顺序（前者优先）。"""
+    return [
+        ARTIFACT_CALIB_DIR / dataset / "calibration.json",
+        CONFIG_CALIB_DIR / dataset / "calibration.json",
+    ]
+
+
+def load_calibration_file(path: Path) -> BiasCalibration:
+    """从 `calibration.json` 读标定。
+
+    文件格式：
+    ```json
+    {
+      "dataset": "mtdsp_0305",
+      "time_base_epoch_s": 1741170938.0,
+      "bias_deg": { "optical": 5.28, "radar": 0.0, "ais": 0.0 },
+      "evidence": { "optical": "...", "radar": "..." }
+    }
+    ```
+    """
+    p = Path(path)
+    data = json.loads(p.read_text(encoding="utf-8"))
+    return BiasCalibration(
+        dataset=data.get("dataset", "unknown"),
+        bias_deg={k: float(v) for k, v in (data.get("bias_deg") or {}).items()},
+        evidence=dict(data.get("evidence") or {}),
+        time_base_epoch_s=float(data.get("time_base_epoch_s") or 0.0),
+        source=str(p),
+    )
+
 
 #: 未标定数据集的兜底：全部不补偿
 #:
@@ -103,14 +128,41 @@ CALIBRATIONS: Dict[str, BiasCalibration] = {
 #: 而超差补偿的代价是「雷达关联被误判为不通过」—— 后者更糟。
 DEFAULT_CALIBRATION = BiasCalibration(
     dataset="__default__",
-    bias_deg={"optical": 0.0, "radar": 0.0, "ais": 0.0},
+    bias_deg={"optical": 0.0, "radar": 0.0, "ais": 0.0, "sonar": 0.0},
     evidence={"*": "未标定数据集，默认不做方位补偿（保守策略）"},
+    source="builtin-default",
 )
 
 
-def get_calibration(dataset: str) -> BiasCalibration:
-    """取某数据集的标定；未标定则返回保守兜底。"""
-    return CALIBRATIONS.get(dataset, DEFAULT_CALIBRATION)
+#: 已加载标定的缓存（按数据集）
+_CALIBRATION_CACHE: Dict[str, BiasCalibration] = {}
+
+
+def get_calibration(dataset: str, *, refresh: bool = False) -> BiasCalibration:
+    """取某数据集的标定；未标定则返回保守兜底。
+
+    【读取顺序】
+      1. `artifacts/{dataset}/calibration.json` —— 运行时副本（重新标定后覆写）
+      2. `config/datasets/{dataset}/calibration.json` —— 版本化真值
+      3. 保守兜底（全部不补偿）
+
+    缓存只缓存「成功读到文件」的结果；兜底不缓存，
+    这样运行期生成标定文件后无需重启服务。
+    """
+    if not refresh and dataset in _CALIBRATION_CACHE:
+        return _CALIBRATION_CACHE[dataset]
+
+    for path in _calib_candidates(dataset):
+        if not path.exists():
+            continue
+        try:
+            calib = load_calibration_file(path)
+        except (json.JSONDecodeError, OSError, ValueError):
+            continue
+        _CALIBRATION_CACHE[dataset] = calib
+        return calib
+
+    return DEFAULT_CALIBRATION
 
 
 def rotate_enu(east: float, north: float, bias_deg: float) -> tuple[float, float]:
@@ -125,24 +177,4 @@ def rotate_enu(east: float, north: float, bias_deg: float) -> tuple[float, float
     return (
         east * cos_a - north * sin_a,
         east * sin_a + north * cos_a,
-    )
-
-
-def load_calibration_file(path: Path) -> BiasCalibration:
-    """从 `calibration.json` 读标定（阶段二接入）。
-
-    文件格式：
-    ```json
-    {
-      "dataset": "mtdsp_0305",
-      "bias_deg": { "optical": 5.28, "radar": 0.0, "ais": 0.0 },
-      "evidence": { "optical": "...", "radar": "..." }
-    }
-    ```
-    """
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    return BiasCalibration(
-        dataset=data.get("dataset", "unknown"),
-        bias_deg={k: float(v) for k, v in (data.get("bias_deg") or {}).items()},
-        evidence=dict(data.get("evidence") or {}),
     )

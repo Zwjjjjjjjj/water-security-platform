@@ -30,11 +30,18 @@ const props = defineProps({
   snapshot: { type: Object, required: true },
   selectedTargetId: { type: String, default: 'T001' },
   layers: { type: Object, default: () => ({ coverage: true, source_tracks: true, fused_tracks: true }) },
+  /**
+   * 「查看轨迹」高亮的目标编号（null = 不高亮）。
+   *
+   * 右侧面板按下「查看轨迹」时置为当前选中目标，
+   * 场景据此把该目标的航迹加粗高亮、其余淡出。
+   */
+  trackHighlightId: { type: String, default: null },
   follow: { type: Boolean, default: false },
   paused: { type: Boolean, default: false },
   mode: { type: String, default: 'overview' },
 })
-const emit = defineEmits(['select-target'])
+const emit = defineEmits(['select-target', 'update:follow'])
 
 const el = shallowRef<HTMLElement | null>(null)
 /** .ws-scene-3d：承载 perspective 的 3D 上下文 */
@@ -2080,14 +2087,116 @@ export type ViewMode = 'subject' | 'follow' | 'overview'
 const viewMode = ref<ViewMode>('subject')
 
 /**
+ * 目标跟随模式的参数。
+ *
+ * 【为什么要有上下限】
+ * 跟随目标带一小段历史，跨度由这段历史反推。
+ * 但若不设限：
+ *   · 目标几乎静止 → 包围盒退化成一个点 → 跨度趋于 0 → 画面贴脸；
+ *   · 目标跑得快 → 历史拉得很长 → 跨度暴涨 → 目标变成一个小点。
+ * 因此跨度夹在 [600m, 2200m]，比例稳定且始终看得清目标。
+ */
+const FOLLOW_HISTORY_POINTS = 12
+const FOLLOW_MIN_SPAN_M = 600
+const FOLLOW_MAX_SPAN_M = 2200
+
+/**
  * 实际生效的取景模式。
  *
- * 外部的「目标跟随」开关（props.follow）会把模式切到 follow，
- * 但如果用户已经在界面上显式选过某个模式，则以用户选择为准。
+ * 【为什么不能只看 viewMode】
+ * 「目标跟随」有**两个入口**：
+ *   1. 顶部操作条上的「目标跟随」开关（`props.follow`，来自 store）；
+ *   2. 场景右上角缩放面板里的「跟随」按钮（`setViewMode('follow')`）。
+ *
+ * 早期实现是 `props.follow && viewMode === 'subject' ? 'follow' : viewMode`，
+ * 后果是**两个入口互相覆盖不了**：
+ *   · 用户在缩放面板点了「跟随」（viewMode='follow'），
+ *     再去关顶部的「目标跟随」开关 → viewMode 仍是 'follow'，
+ *     画面继续跟着走，开关状态与画面**对不上**；
+ *   · 反过来也一样：顶部开关打开后，在缩放面板点「主体」，
+ *     viewMode 变成 'subject'，此时 `props.follow` 又把它拽回 follow，
+ *     用户明明点了「主体」，画面却还在跟随。
+ *
+ * 【现在的规则 —— 一个真相源】
+ * 只要 `props.follow` 为真，就一定是跟随模式（顶部开关是主开关）；
+ * 顶部开关关掉后，才轮到场景内的显式选择（viewMode）说话。
+ * 这样两个入口的状态永远与画面一致，不会出现「开关关了还在跟」。
  */
 const effectiveViewMode = computed<ViewMode>(() =>
-  props.follow && viewMode.value === 'subject' ? 'follow' : viewMode.value,
+  props.follow ? 'follow' : viewMode.value,
 )
+
+/**
+ * 水下目标的屏幕位置（容器像素），由水下渲染层上报。
+ *
+ * 【为什么单独存一份】
+ * 水下目标的屏幕位置由 `SceneUnderwaterV2` 的渲染逻辑唯一决定
+ * （沿已绘制航迹按回放时刻的弧长比例推进 + 深度纵向偏移）。
+ * 父组件若自己用 `snapshot` 里的 `view_u/view_v` 重算，
+ * 得到的是 demo-engine 的**时间线性插值**位置 —— 与渲染位置不是同一点，
+ * 差可达数百米，表现为「镜头跟的是一个看不见的点」。
+ *
+ * 所以由渲染层上报（谁画谁报），跟随直接采用，保证严丝合缝。
+ */
+const underTargetPos = ref<{ id: string; x: number; y: number } | null>(null)
+
+/**
+ * 接收水下渲染层上报的目标位置。
+ *
+ * 若正处于跟随模式，立刻把目标移到可见区中心。
+ */
+function onUnderTargetPos(p: { id: string; x: number; y: number }) {
+  underTargetPos.value = p
+  if (effectiveViewMode.value !== 'follow') return
+  if (userViewAdjusted.value) return
+  if (p.id !== props.selectedTargetId) return
+  centerOnContainerPoint(p.x, p.y)
+}
+
+/**
+ * 把容器像素点移到「可见区中心」。
+ *
+ * 【为什么需要容器像素这一层】
+ * 水下目标的位置本就在容器像素系里（渲染层直接给出），
+ * 若再绕道 ENU 往返一次，深度偏移等信息就丢了。
+ * 这里直接把「容器像素 → ENU」反解一次，得到等价的视口。
+ *
+ * @param cx 目标在容器中的 X 像素
+ * @param cy 目标在容器中的 Y 像素
+ */
+function centerOnContainerPoint(cx: number, cy: number) {
+  const W = el.value?.clientWidth || 960
+  const H = el.value?.clientHeight || 500
+  const g = gridFor()
+  const plotW = Math.max(50, W - g.left - g.right)
+  const plotH = Math.max(50, H - g.top - g.bottom)
+  const v = viewRange.value
+  const spanX = v.xMax - v.xMin
+  const spanY = v.yMax - v.yMin
+  if (spanX <= 0 || spanY <= 0) return
+
+  /* 容器像素 → ENU（视口左上角为绘图区原点） */
+  const targetE = v.xMin + (cx - g.left) / plotW * spanX
+  const targetN = v.yMax - (cy - g.top) / plotH * spanY
+
+  /* 目标 → 可见区中心（与 fitFollowRange 同一套横向修正） */
+  const occ = panelOcclusion(W)
+  const visibleCenter = (occ.left + occ.right) / 2
+  const pxPerM = plotW / spanX
+  const shiftE = (plotW / 2 - visibleCenter) / pxPerM
+
+  const dx = targetE + shiftE - (v.xMin + v.xMax) / 2
+  const dy = targetN - (v.yMin + v.yMax) / 2
+
+  const DEAD_ZONE_M = 2
+  if (Math.abs(dx) < DEAD_ZONE_M && Math.abs(dy) < DEAD_ZONE_M) return
+
+  viewRange.value = {
+    xMin: v.xMin + dx, xMax: v.xMax + dx,
+    yMin: v.yMin + dy, yMax: v.yMax + dy,
+  }
+  applyView()
+}
 
 /**
  * 有效内容包围盒（米制 ENU）。
@@ -2132,12 +2241,34 @@ function collectContentPoints(targets: any[]): [number, number][] {
     const [e2, n2] = designToMeter(1000, 165)
     pts.push([e1, n1], [e2, n2])
   }
-  // 目标当前位置
+  /**
+   * 目标航迹点。
+   *
+   * 【为什么优先用 `all_tracks`】
+   * 原先只按「当前已激活目标的历史航迹」取点，而这些点随回放时刻变化，
+   * 导致正俯视模式的取景也会跟着漂移 —— 同一时刻打开可能得到不同视野。
+   *
+   * 改用 `all_tracks`（数据集里全部目标的整条轨迹）后，
+   * 取景与回放时刻无关，打开即稳定。
+   */
+  const allTracks: any[] = (props.snapshot as any)?.all_tracks || []
+  if (allTracks.length) {
+    for (const t of allTracks) {
+      /* 【水下目标不参与取景】
+       * 水下目标走的是声纳量测的 view_u/view_v 定位体系，
+       * 与水面实测 ENU 混算会让水面视野被拉偏。
+       * 水下模式有自己的取景逻辑（底图铺满 + 声纳覆盖区）。 */
+      if ((t.domain || 'surface') === 'underwater') continue
+      for (const p of t.samples || []) {
+        if (p.east_m == null || p.north_m == null) continue
+        pts.push([p.east_m, p.north_m])
+      }
+    }
+    return pts
+  }
+
+  // 兜底：无 all_tracks 时退回「当前目标 + 实测航迹点」
   for (const t of targets) {
-    /* 【水下目标不参与取景】
-     * 水下目标走的是声纳量测的 view_u/view_v 定位体系，
-     * 与水面实测 ENU 混算会让水面视野被拉偏。
-     * 水下模式有自己的取景逻辑（底图铺满 + 声纳覆盖区）。 */
     if ((t.domain || 'surface') === 'underwater') continue
     if (t.east_m != null && t.north_m != null) pts.push([t.east_m, t.north_m])
     // 实测航迹点
@@ -2335,10 +2466,11 @@ function fitUnderwaterRange(): {
   /* 收集水下内容点（归一化坐标） */
   const normPts: [number, number][] = []
 
-  /* 声纳站（含演示用的多个显示节点） */
+  /* 声纳站（S01/S02/S03 三个独立站，各自带 view_u/view_v） */
   const devices = (props.snapshot as any)?.devices || []
   for (const d of devices) {
     if (d.kind !== 'sonar') continue
+    /* 兼容旧结构：若某设备带 display_nodes 则用节点，否则用站位本身 */
     const nodes = (d.display_nodes || []).length ? d.display_nodes : [d]
     for (const n of nodes) {
       const u = n.view_u ?? d.view_u
@@ -2348,15 +2480,36 @@ function fitUnderwaterRange(): {
     }
   }
 
-  /* 水下目标（含已走过的航迹） */
-  for (const t of (props.snapshot as any)?.targets || []) {
-    if ((t.domain || 'surface') !== 'underwater') continue
-    const src: any[] = t.full_track?.length ? t.full_track : t.history || []
-    for (const p of src) {
-      if (p.view_u == null || p.view_v == null) continue
-      normPts.push([p.view_u, p.view_v])
+  /**
+   * 水下目标（含整条航迹）。
+   *
+   * 【为什么优先用 `all_tracks`】
+   * `full_track` 只挂在**当前已激活**的目标上，而水下目标是依次生效的
+   * （U003 从 20 s 才出现）。若只按已激活目标取景，
+   * 开局视野就只覆盖 U001/U002，声纳波与 U003 被推到画面外，
+   * 要等 20 秒后才自己恢复 —— 与水面同样的「开局比例不对」问题。
+   *
+   * `all_tracks` 是数据集里全部目标的整条轨迹，与当前时刻无关，
+   * 取景因此稳定。缺失时退回 `full_track` / `history`。 */
+  const allTracks: any[] = (props.snapshot as any)?.all_tracks || []
+  if (allTracks.length) {
+    for (const t of allTracks) {
+      if ((t.domain || 'surface') !== 'underwater') continue
+      for (const p of t.samples || []) {
+        if (p.view_u == null || p.view_v == null) continue
+        normPts.push([p.view_u, p.view_v])
+      }
     }
-    if (t.view_u != null && t.view_v != null) normPts.push([t.view_u, t.view_v])
+  } else {
+    for (const t of (props.snapshot as any)?.targets || []) {
+      if ((t.domain || 'surface') !== 'underwater') continue
+      const src: any[] = t.full_track?.length ? t.full_track : t.history || []
+      for (const p of src) {
+        if (p.view_u == null || p.view_v == null) continue
+        normPts.push([p.view_u, p.view_v])
+      }
+      if (t.view_u != null && t.view_v != null) normPts.push([t.view_u, t.view_v])
+    }
   }
 
   if (!normPts.length) return null
@@ -2409,6 +2562,237 @@ function fitUnderwaterRange(): {
   }
 }
 
+/**
+ * 目标（或历史点）的 ENU 米制坐标。
+ *
+ * 【为什么需要这个函数】
+ * 两套定位体系：
+ *   · 水面目标：实测 ENU（east_m / north_m）；
+ *   · 水下目标：声纳量测的底图配准坐标（view_u / view_v，归一化 0~1）。
+ *
+ * 水下目标**没有** ENU —— 声纳扇面几何未解出（`enu_valid: false`），
+ * 强行造一个 ENU 就是「看似对齐、实则错误」的坐标。
+ * 但视图跟随对两个域都要能用，所以按底图仿射把 view_u/view_v 换算成 ENU
+ * （与 `fitUnderwaterRange` 完全同一套换算），
+ * 保证两套坐标下算出的视口指向**同一个物理位置**。
+ *
+ * @returns [east_m, north_m]；无法确定时返回 null
+ */
+function targetEnuOf(p: any): [number, number] | null {
+  if (!p) return null
+  if (p.east_m != null && p.north_m != null) return [p.east_m, p.north_m]
+  if (p.view_u != null && p.view_v != null) {
+    return imageToEnu(p.view_u * OBLIQUE_NAT_W, p.view_v * OBLIQUE_NAT_H)
+  }
+  return null
+}
+
+/**
+ * 目标跟随模式的取景。
+ *
+ * 【设计要点】
+ * 1. **中心 = 可见区中心**：左右侧栏各浮约 460px，中央 1920px 里
+ *    只有中间约 972px 可见。目标若停在「画面正中」，
+ *    在斜视模式下会被 `shiftE` 推到侧栏底下 —— 必须按可见区居中。
+ * 2. **跨度自适应但有上下限**：
+ *    跟随目标带一小段历史（表达运动趋势），按其包围盒换算跨度；
+ *    但跨度必须有下限（目标很小时不至于贴脸）与上限
+ *    （目标群很大时不至于把别的目标全甩到画外）。
+ * 3. **比例稳定**：跨度在上下限之间变化，避免目标移动时画面忽大忽小。
+ *
+ * @param targets 当前快照的目标集合
+ * @param sel     当前选中目标（可能为 undefined）
+ * @param W/H     容器宽高（容器像素）
+ * @param plotW/plotH 绘图区宽高（容器像素）
+ */
+function fitFollowRange(
+  targets: any[],
+  sel: any,
+  W: number,
+  H: number,
+  plotW: number,
+  plotH: number,
+): { xMin: number; xMax: number; yMin: number; yMax: number } | null {
+  if (!sel) return null
+
+  /* ================================================================
+   * 【目标位置 —— 水面用 ENU，水下用底图归一化坐标】
+   *
+   * 两套定位体系，不能混用：
+   *   · 水面目标：实测 ENU（east_m / north_m）；
+   *   · 水下目标：声纳量测的底图配准坐标（view_u / view_v，归一化 0~1）。
+   *
+   * 水下目标**没有** ENU —— 声纳扇面几何未解出（`enu_valid: false`），
+   * 强行给它们造一个 ENU 就是「看似对齐、实则错误」的坐标。
+   * 但跟随仍然要能工作，所以按底图仿射把 view_u/view_v 换算成 ENU
+   * （与 `fitUnderwaterRange` 完全同一套换算），
+   * 这样视口在两套坐标下是**同一个物理位置**。
+   * 换算逻辑见 `targetEnuOf`。
+   * ================================================================ */
+  const pos = targetEnuOf(sel)
+  if (!pos) return null
+  const selE = pos[0]
+  const selN = pos[1]
+
+  /* ================================================================
+   * 【水下目标 · 走独立分支】
+   *
+   * 水下目标的屏幕位置由渲染层（`SceneUnderwaterV2`）按
+   * 「沿已绘制航迹的弧长比例推进 + 深度纵向偏移」算出，
+   * 与快照里的 `view_u/view_v`（demo-engine 的时间线性插值）
+   * **不是同一个点**，实测可差数百米。
+   *
+   * 所以水下跟随：
+   *   · 中心 = 渲染层上报的位置（`underTargetPos`，容器像素）；
+   *   · 跨度 = 水下内容的整体跨度（复用 `fitUnderwaterRange` 的规则），
+   *     只把中心换成选中目标 —— 这样声纳波与其它水下目标仍在画面里。
+   *
+   * 若上报位置尚未到达（刚切场景），退回用 ENU 估算，
+   * 下一次上报会自动纠正。
+   * ================================================================ */
+  if (isUnder.value) {
+    const uw = fitUnderwaterRange()
+    if (!uw) return null
+    const spanX = uw.xMax - uw.xMin
+    const spanY = uw.yMax - uw.yMin
+    const s = Math.max(spanX / plotW, spanY / plotH)
+    const fxSpan = s * plotW
+    const fySpan = s * plotH
+
+    /* 中心：优先用渲染层上报的容器像素位置 */
+    let cE = selE
+    let cN = selN
+    const rep = underTargetPos.value
+    if (rep && rep.id === props.selectedTargetId) {
+      /* 容器像素 → ENU（按当前水下跨度反解） */
+      const g = gridFor()
+      const W2 = el.value?.clientWidth || 960
+      const H2 = el.value?.clientHeight || 500
+      const pW = Math.max(50, W2 - g.left - g.right)
+      const pH = Math.max(50, H2 - g.top - g.bottom)
+      const curSpanX = viewRange.value.xMax - viewRange.value.xMin
+      const curSpanY = viewRange.value.yMax - viewRange.value.yMin
+      if (curSpanX > 0 && curSpanY > 0) {
+        cE = viewRange.value.xMin + (rep.x - g.left) / pW * curSpanX
+        cN = viewRange.value.yMax - (rep.y - g.top) / pH * curSpanY
+      }
+    }
+
+    const pxPerM = plotW / fxSpan
+    const occ = panelOcclusion(W)
+    const visibleCenter = (occ.left + occ.right) / 2
+    const shiftE = (plotW / 2 - visibleCenter) / pxPerM
+
+    const range = {
+      xMin: cE - fxSpan / 2 + shiftE, xMax: cE + fxSpan / 2 + shiftE,
+      yMin: cN - fySpan / 2, yMax: cN + fySpan / 2,
+    }
+    viewRange.value = range
+    const sc = Math.max((range.xMax - range.xMin) / plotW, (range.yMax - range.yMin) / plotH)
+    scalePx.value = Math.round(pickScale(sc) / sc)
+    scaleLabel.value = scaleText(pickScale(sc))
+    recordAutoFitSpan(range)
+    return range
+  }
+
+  /* ================================================================
+   * 【跨度 —— 只用「当前时刻之前」的历史点】
+   *
+   * `full_track` 是该目标的**整条**轨迹，包含当前时刻**之后**的点。
+   * 若直接取尾部 12 个点，跨度会被拉到未来 —— 画面里目标只是个小点，
+   * 而且回放推进时跨度会一路变化（抖动）。
+   *
+   * 因此这里按 `time_ms` 过滤出「不晚于当前时刻」的点，
+   * 再取最后 N 个。这样跨度反映的是**目标身后**的运动趋势，
+   * 语义与画面上画出来的尾迹一致。
+   * ================================================================ */
+  const nowMs = (props.snapshot as any)?.time_ms ?? Number.MAX_SAFE_INTEGER
+  const hist: any[] = sel.full_track?.length ? sel.full_track : sel.history || []
+  const past = hist.filter((p: any) => p?.time_ms == null || p.time_ms <= nowMs)
+
+  const pts: [number, number][] = []
+  pts.push([selE, selN])
+  for (const p of past.slice(-FOLLOW_HISTORY_POINTS)) {
+    const hp = targetEnuOf(p)
+    if (hp) pts.push(hp)
+  }
+
+  let eMin = Infinity, eMax = -Infinity, nMin = Infinity, nMax = -Infinity
+  for (const [e, n] of pts) {
+    if (e < eMin) eMin = e
+    if (e > eMax) eMax = e
+    if (n < nMin) nMin = n
+    if (n > nMax) nMax = n
+  }
+  if (!isFinite(eMin)) {
+    eMin = eMax = selE!
+    nMin = nMax = selN!
+  }
+
+  /* 可见区（两侧栏之间） */
+  const occ = panelOcclusion(W)
+  const visibleW = Math.max(200, occ.right - occ.left)
+  const visibleCenter = (occ.left + occ.right) / 2
+
+  /* 目标群在可见区内的可用宽度（留出标签余量） */
+  const LABEL_PAD_PX = 70
+  const usableW = Math.max(120, visibleW - LABEL_PAD_PX * 2)
+  const usableH = Math.max(120, plotH - LABEL_PAD_PX * 2)
+
+  /* 由目标包围盒反推「米/像素」 */
+  const spanEW = eMax - eMin
+  const spanNH = nMax - nMin
+  const pxPerM = Math.max(
+    Math.max(1e-6, spanEW / usableW),
+    Math.max(1e-6, spanNH / usableH),
+  )
+
+  /* 视口跨度（米），并夹在 [FOLLOW_MIN_SPAN_M, FOLLOW_MAX_SPAN_M] */
+  let spanX = pxPerM * plotW
+  let spanY = pxPerM * plotH
+  /* 等比例：1 米(E) 与 1 米(N) 在屏幕上等长 */
+  const s = Math.max(spanX / plotW, spanY / plotH)
+  spanX = s * plotW
+  spanY = s * plotH
+  if (spanX < FOLLOW_MIN_SPAN_M) {
+    spanX = FOLLOW_MIN_SPAN_M
+    spanY = (FOLLOW_MIN_SPAN_M * plotH) / Math.max(1, plotW)
+  } else if (spanX > FOLLOW_MAX_SPAN_M) {
+    spanX = FOLLOW_MAX_SPAN_M
+    spanY = (FOLLOW_MAX_SPAN_M * plotH) / Math.max(1, plotW)
+  }
+  const finalPxPerM = plotW / spanX
+
+  /* ================================================================
+   * 【中心锚定 —— 目标「当前位置」，不是历史包围盒的中心】
+   *
+   * 【为什么这是关键】
+   * 跟随的语义是「镜头跟着目标走」，所以画面中央必须是目标**此刻**的位置。
+   * 若用「当前位置 + 历史」的包围盒中心：
+   *   · 目标已经走了 200 米，包围盒中心仍在 100 米处（身后）；
+   *   · 画面中央显示的是目标的**旧位置**，目标在画面里偏到一边；
+   *   · 越快的水面目标偏得越离谱。
+   *
+   * 实测（V2 斜视，T001）：
+   *   目标当前位置 E=540.46 → 屏幕 x=1232px
+   *   包围盒中心     E=455.48 → 屏幕 x=960px（可见区中心）
+   * 差了 272px —— 目标明显不在画面中央。
+   *
+   * 【修正后】
+   *   · 中心 = 目标当前位置；
+   *   · 历史**只**用来决定跨度（画面要能看到目标身后的运动趋势）；
+   *   · 跨度以目标为中心对称展开。
+   * ================================================================ */
+  const cE = selE!
+  const cN = selN!
+  const shiftE = (plotW / 2 - visibleCenter) / finalPxPerM
+
+  return {
+    xMin: cE - spanX / 2 + shiftE, xMax: cE + spanX / 2 + shiftE,
+    yMin: cN - spanY / 2, yMax: cN + spanY / 2,
+  }
+}
+
 /** 等比例视口:保证 1m(E) 与 1m(N) 在屏幕上等长,跟随/缩放均成立 */
 function fitRanges(targets: any[]) {
   const W = el.value?.clientWidth || 960
@@ -2434,6 +2818,43 @@ function fitRanges(targets: any[]) {
     return range2
   }
   const mode: ViewMode = effectiveViewMode.value
+
+  /* ================================================================
+   * 【目标跟随 · 专用取景】
+   *
+   * 必须放在**斜视分支之前** —— 斜视分支在 `mode !== 'follow'` 时
+   * 会先行返回并按「全部目标 + 背景铺满」取景，跟随根本走不到下面。
+   *
+   * 【为什么跟随不能沿用原来的 1800×1300 米固定跨度】
+   * 原实现是「以选中目标为中心 + 固定跨度」，有两个硬伤：
+   *   1. **中心是画面中心，不是可见区中心** ——
+   *      左右侧栏各浮约 460px，中央显示区 1920px 里只有中间 ~972px 可见。
+   *      目标放在画面正中，恰好落在可见区正中，这本身没错；
+   *      但斜视模式有 `shiftE` 修正（把内容推到可见区中心），
+   *      跟随分支没有这一步 → 目标被推到侧栏底下，看不见。
+   *   2. **跨度固定 1800×1300 米** ——
+   *      目标群铺满全屏时可能跨 3000 米，1800 米跨度会让别的目标全在画外；
+   *      目标很集中时又显得过远。
+   *
+   * 【现在的取景规则】
+   *   · 跨度：以选中目标为中心，取「最近一段历史 + 当前位置」的包围盒，
+   *     再按可见区宽度换算，并设上下限（不小于 600 米，不大于 2200 米）；
+   *   · 中心：**可见区中心**（用 `shiftE` 把目标推到侧栏之间）；
+   *   · 缩放比例稳定，不随目标移动而抖动。
+   * ================================================================ */
+  if (mode === 'follow') {
+    const r = fitFollowRange(targets, sel, W, H, plotW, plotH)
+    if (r) {
+      viewRange.value = r
+      const s = Math.max((r.xMax - r.xMin) / plotW, (r.yMax - r.yMin) / plotH)
+      scalePx.value = Math.round(pickScale(s) / s)
+      scaleLabel.value = scaleText(pickScale(s))
+      recordAutoFitSpan(r)
+      return r
+    }
+    /* 选中的目标当前不可用（未激活 / 无坐标）→ 退回总览取景，
+       否则画面会跳到一个空视口。 */
+  }
 
   /* ================================================================
    * 【水下模式 · 独立取景】
@@ -2532,6 +2953,44 @@ function fitRanges(targets: any[]) {
       const hist: any[] = t.history || []
       for (const p of hist.slice(-8)) {
         if (p.east_m != null && p.north_m != null) tgtPts.push([p.east_m, p.north_m])
+      }
+    }
+
+    /* ---------------------------------------------------------------
+     * 【取景基准：整段数据集的完整轨迹】
+     *
+     * 上面的循环按「当前已激活的目标 + 最近 8 个历史点」取点，
+     * 而这两者都**随回放时刻变化**，于是取景跟着漂移 —— 这正是 bug 根因：
+     *   · t=0   ：只有 T001 / T004 生效，两船相距约 600 米
+     *              → 目标包围盒很小 → 反推视野跨度仅 1821 米
+     *              → 比例尺掉到「100 米」档，画面被放大到严重失真
+     *   · t=13s ：T002 才出现（横跨约 3000 米）
+     *              → 视野跨度 6725 米 → 比例尺「200 米」，恢复正常
+     *
+     * 用户看到的正是「实时监控一开头画面不是全局的、
+     * 复位比例也按不回正确比例，放几秒才恢复」。
+     *
+     * 修正：取景改用 `snapshot.all_tracks` ——
+     * 数据集里**每个目标的整条轨迹**，与当前时刻无关。
+     * 于是：
+     *   · 打开即最终视野（不再需要等目标陆续出现）；
+     *   · 回放过程中比例尺不再跳档；
+     *   · 「复位比例」在任何时刻都回到同一个正确视野。
+     *
+     * `all_tracks` 由 demo-engine 随快照一起提供；
+     * 万一缺失（其它数据源），则退回上面的「已激活目标」逻辑。
+     * --------------------------------------------------------------- */
+    const allTracks: any[] = (props.snapshot as any)?.all_tracks || []
+    if (allTracks.length) {
+      /* 用全量轨迹重算包围盒（清掉上面的时段切片结果） */
+      tgtPts.length = 0
+      for (const t of allTracks) {
+        if ((t.domain || 'surface') === 'underwater') continue
+        const samples: any[] = t.samples || []
+        for (const p of samples) {
+          if (p.east_m == null || p.north_m == null) continue
+          tgtPts.push([p.east_m, p.north_m])
+        }
       }
     }
 
@@ -2681,7 +3140,15 @@ function nearestOnPolyline(
  * 之前所有尾迹都是 2~3px，多条船的航迹叠在一起，
  * 整个海面被粗线糊住，船体贴图与厂区细节反而看不清。
  */
-function trailSeries(name: string, color: string, pts: number[][], isSel: boolean, z: number) {
+function trailSeries(
+  name: string,
+  color: string,
+  pts: number[][],
+  isSel: boolean,
+  z: number,
+  /** 整体透明度覆盖（「查看轨迹」淡出其它目标时用） */
+  alphaMul = 1,
+) {
   if (pts.length < 2) return []
   const K = 6
   const out: any[] = []
@@ -2690,10 +3157,15 @@ function trailSeries(name: string, color: string, pts: number[][], isSel: boolea
     const a = Math.floor((i * (n - 1)) / K)
     const b = Math.floor(((i + 1) * (n - 1)) / K)
     if (b <= a) continue
-    /* 淡入曲线：选中目标保持完整的 0.18→1.0；
-     * 未选中目标压到 0.10→0.45，避免抢戏。 */
-    const base = isSel ? 0.18 : 0.1
-    const span = isSel ? 0.82 : 0.35
+    /* 淡入曲线：选中目标保持完整的 0.25→1.0；
+     * 未选中目标压到 0.18→0.6。
+     *
+     * 【为什么调亮了】
+     * 之前未选中目标是 0.10→0.45，且线宽只有 1.1px，
+     * 在深色海图上几乎看不见 —— 用户反馈「融合航迹图层没作用」。
+     * 现在保证任何目标的最尾一段都是清晰可见的。 */
+    const base = isSel ? 0.25 : 0.18
+    const span = isSel ? 0.75 : 0.42
     out.push({
       name: `${name}-seg${i}`,
       type: 'line',
@@ -2702,8 +3174,8 @@ function trailSeries(name: string, color: string, pts: number[][], isSel: boolea
       silent: true,
       lineStyle: {
         color,
-        width: isSel ? 2.4 : 1.1,
-        opacity: base + (span * (i + 1)) / K,
+        width: isSel ? 2.6 : 1.6,
+        opacity: (base + (span * (i + 1)) / K) * alphaMul,
         shadowColor: color,
         /* 辉光只给选中目标 */
         shadowBlur: isSel && i === K - 1 ? 9 : 0,
@@ -2802,6 +3274,16 @@ function buildOption() {
     const c = targetColor(t.global_track_id)
     const isSel = t.global_track_id === props.selectedTargetId
     const isMooredTarget = mooredIds.has(t.global_track_id)
+    /* 「查看轨迹」高亮态：
+     * 高亮目标的航迹保持醒目，其余目标的航迹压到很淡 ——
+     * 这样用户能一眼看出「现在在看谁的航迹」。 */
+    const hl = props.trackHighlightId
+    const hlActive = !!hl
+    const isHl = hl === t.global_track_id
+    /* 高亮目标用满强度；其余目标淡出 */
+    const trackAlpha = hlActive ? (isHl ? 1 : 0.18) : 1
+    const trackWidth = hlActive ? (isHl ? 1 : 0.8) : 1
+
     if (props.layers.source_tracks && !isMooredTarget) {
       for (const s of t.source_histories || []) {
         const raw = (s.history || []).map((p: any) => [p.east_m, p.north_m] as [number, number])
@@ -2821,17 +3303,20 @@ function buildOption() {
           showSymbol: false,
           silent: true,
           lineStyle: {
-            color: s.source_id === 'R01' ? 'rgba(77,166,255,0.7)' : 'rgba(62,243,163,0.7)',
-            /* 【航迹减细，只突出选中目标】
-             * 未选中的源点迹压到 0.8px 并降低透明度；
-             * 选中目标才给到 1.4px。
-             * 之前所有航迹都是 1.1~1.8px，多条叠加后
-             * 画面被线糊住，船只与厂区反而看不清。 */
-            width: isSel ? 1.4 : 0.8,
-            opacity: isSel ? 0.85 : 0.5,
+            color: s.source_id === 'R01' ? 'rgba(77,166,255,0.95)' : 'rgba(62,243,163,0.95)',
+            /* 【航迹线宽与透明度】
+             *
+             * 之前未选中的源点迹只有 0.8px / 透明度 0.5，
+             * 在 1920×870 的画面上几乎不可见 ——
+             * 用户反馈「源点迹图层勾了也没作用」。
+             *
+             * 现在提到 1.2px / 0.75，选中目标 1.8px / 1.0，
+             * 既有足够的辨识度，又不至于让多条航迹把画面糊住。 */
+            width: (isSel || isHl) ? 1.8 : 1.2,
+            opacity: (isSel ? 1 : 0.75) * trackAlpha,
             type: s.source_id === 'R01' ? 'dashed' : 'dotted',
           },
-          z: 4,
+          z: isHl ? 6 : 4,
         })
       }
     }
@@ -2879,7 +3364,9 @@ function buildOption() {
       }
 
       const pts = drawn.length >= 2 ? drawn : allPts
-      series.push(...trailSeries(`${t.global_track_id}-fused`, c, pts, isSel, 5))
+      /* 高亮目标：线宽加大、辉光更强、层级提到最上；
+       * 其余目标在高亮态下淡出。 */
+      series.push(...trailSeries(`${t.global_track_id}-fused`, c, pts, isSel || isHl, isHl ? 7 : 5, trackAlpha))
       /* 时间标记:每 30s 取一个,重叠隐藏。
        *
        * 标记位置取自「修正后的航迹折线」上最接近该时刻的测点的点，
@@ -3077,7 +3564,28 @@ function buildOption() {
 
   return {
     backgroundColor: 'transparent',
-    animation: !props.paused,
+    /**
+     * 【必须关闭 ECharts 动画 —— 这就是「源点迹 / 融合航迹看不出效果」的根因】
+     *
+     * 播放时 `render()` 每帧（~100ms）都用 `replaceMerge` 整体重建 series。
+     * ECharts 默认的 series 动画是「从上一个状态渐变到新状态」，
+     * 每次 replaceMerge 都会把 series 重置成**动画起点**（线条长度为 0），
+     * 然后在 ~1000ms 内慢慢长出来。
+     *
+     * 但重建频率（10Hz）远快于动画时长（1Hz），
+     * 于是每一帧都停在「刚起步」的阶段 —— 画布上几乎什么都没有。
+     *
+     * 实测（1920×870，DPR=2）：
+     *   动画开启 → 画布仅 606 个非空像素
+     *   动画关闭 → 画布 48510 个非空像素（差 80 倍）
+     * 也就是说：航迹线其实存在，但始终「长不出来」，
+     * 表现为「图层开关勾了也没反应 / 航迹基本看不见」。
+     *
+     * 动画在这里本来也没有价值 ——
+     * 场景本身是逐帧刷新的实时回放，
+     * 位置由数据决定，不需要 ECharts 再补一段过渡动画。
+     */
+    animation: false,
     grid: gridFor(),
     /* 关闭 axisPointer 的联动十字线。
      * 默认样式是浅灰白（#B9BEC9）的虚线，拖动时会被激活，
@@ -3860,6 +4368,13 @@ function zoomBy(factor: number) {
 function setViewMode(mode: ViewMode) {
   viewMode.value = mode
   userViewAdjusted.value = false
+  /* 【与顶部「目标跟随」开关保持同步】
+   * 场景内的「跟随」按钮与顶部的「目标跟随」开关是**同一件事的两个入口**。
+   * 若不在这里回写 store，用户点场景内的「跟随」后，
+   * 顶部开关仍显示「未开启」—— 两个控件状态对不上，用户不知道当前到底跟没跟。
+   *
+   * 回写 `update:follow`，父组件再写回 store，形成单一真相源。 */
+  emit('update:follow', mode === 'follow')
   const targets = (props.snapshot as any)?.targets || []
   const range = fitRanges(targets)
   if (range) {
@@ -4022,6 +4537,79 @@ onBeforeUnmount(() => {
 
 watch(() => [props.snapshot, props.selectedTargetId, props.layers, props.follow, props.paused, props.mode], render, { deep: true })
 
+/**
+ * 切换选中目标 → 视图跟过去。
+ *
+ * 【为什么必须单独监听 selectedTargetId】
+ * 上面的 `watch` 只负责 `render()`（重画航迹/目标），
+ * 它**不改变视口**。所以切换目标时：
+ *   · 画面里被高亮的是新目标（render 生效）；
+ *   · 但镜头还停在旧目标的位置 → 新目标可能压根不在画面里。
+ * 这就是「切换不同目标，视图要跟上去追踪」缺失的原因。
+ *
+ * 【跟随模式下的处理】
+ * 跟随模式下重新按新目标取景（跨度也一起重算），
+ * 而不是只平移 —— 不同目标的运动速度/历史长度不同，
+ * 跨度应当跟着目标调整。
+ *
+ * 【非跟随模式】
+ * 不动视口。用户没要求跟随，切换目标不该抢走镜头。
+ */
+watch(
+  () => props.selectedTargetId,
+  (id, oldId) => {
+    if (!id || id === oldId) return
+    if (effectiveViewMode.value !== 'follow') return
+    /* 用户手动缩放/平移过 → 不抢镜头（尊重用户操作） */
+    if (userViewAdjusted.value) return
+    const targets = (props.snapshot as any)?.targets || []
+    const sel = targets.find((t) => t.global_track_id === id)
+    /* 水下目标没有 ENU（只有 view_u/view_v），同样要能跟随，
+       所以用 `targetEnuOf` 统一判断两套定位体系。 */
+    if (!targetEnuOf(sel)) return
+    /* 新目标可能尚未激活（未出现在 targets 里）→ 下一帧再试 */
+    nextTick(() => {
+      const ts = (props.snapshot as any)?.targets || []
+      const s2 = ts.find((t) => t.global_track_id === id)
+      if (!targetEnuOf(s2)) return
+      const range = fitRanges(ts)
+      if (range) {
+        viewRange.value = range
+        applyView()
+      }
+      /* 水下目标：渲染层上报位置后会自动居中（onUnderTargetPos），
+         这里再补一次，确保切换瞬间就到位。 */
+      const rep = underTargetPos.value
+      if (isUnder.value && rep && rep.id === id) {
+        centerOnContainerPoint(rep.x, rep.y)
+      }
+    })
+  },
+)
+
+/**
+ * 「目标跟随」开关变化 → 立即切换取景模式。
+ *
+ * 【为什么需要】
+ * 开关打开时，用户期待画面**立刻**切到跟随（以当前目标为中心）；
+ * 关闭时期待立刻回到原来的取景。
+ * 若只依赖 `render()`，视口不会变化 —— 开关变了但画面没反应。
+ */
+watch(
+  () => props.follow,
+  (on) => {
+    /* 用户手动调过视图就不抢（尊重用户操作） */
+    if (userViewAdjusted.value) return
+    const targets = (props.snapshot as any)?.targets || []
+    if (!targets.length) return
+    const range = fitRanges(targets)
+    if (range) {
+      viewRange.value = range
+      applyView()
+    }
+  },
+)
+
 /* 播放过程中：视野保持稳定，仅在目标逼近边缘时微调平移（不缩放）。 */
 watch(
   () => (props.snapshot as any)?.time_ms,
@@ -4090,6 +4678,73 @@ function nudgeFrameIfNeeded() {
   if (effectiveViewMode.value === 'overview') return
   const targets = (props.snapshot as any)?.targets || []
   if (!targets.length) return
+
+  /* ================================================================
+   * 【目标跟随 · 持续居中】
+   *
+   * 跟随模式的语义是「目标始终在画面中央」，
+   * 不是「目标别跑到画面外面就行」。
+   *
+   * 原实现只有**边缘微调**：目标没贴近边缘就完全不动。
+   * 在跟随模式下这有两个问题：
+   *   1. 目标在画面里漂 —— 它慢慢移到边上才被拉回来，
+   *      用户看到的是「船在往外滑」，而不是「镜头跟着船走」；
+   *   2. 切换目标后视口不会重新取景 ——
+   *      `nudgeFrameIfNeeded` 用的是 `targets[0]` 兜底，
+   *      新目标若在视口内就什么都不做，画面不会跟过去。
+   *
+   * 现在跟随模式直接按「目标当前位置 + 当前跨度」重算视口中心，
+   * 并按可见区中心做横向修正（与 `fitFollowRange` 同一规则），
+   * 保证切换目标后画面立刻跟上去。
+   * ================================================================ */
+  if (effectiveViewMode.value === 'follow') {
+    /* 【水下目标】直接用渲染层上报的容器像素位置 ——
+     * 那是水下符号真正被画出来的位置（沿航迹弧长推进 + 深度偏移），
+     * 与快照里的时间线性插值不是同一点。 */
+    const rep = underTargetPos.value
+    if (isUnder.value && rep && rep.id === props.selectedTargetId) {
+      centerOnContainerPoint(rep.x, rep.y)
+      return
+    }
+
+    const sel = targets.find((t) => t.global_track_id === props.selectedTargetId)
+    const pos = targetEnuOf(sel)
+    if (!pos) return
+    const v = viewRange.value
+    const spanX = v.xMax - v.xMin
+    const spanY = v.yMax - v.yMin
+    if (spanX <= 0 || spanY <= 0) return
+
+    const W = el.value?.clientWidth || 960
+    const g = gridFor()
+    const plotW = Math.max(50, W - g.left - g.right)
+    const pxPerM = plotW / spanX
+
+    /* 目标 → 可见区中心（与 fitFollowRange 同一套换算） */
+    const occ = panelOcclusion(W)
+    const visibleCenter = (occ.left + occ.right) / 2
+    const shiftE = (plotW / 2 - visibleCenter) / pxPerM
+
+    const targetCx = pos[0] + shiftE
+    const targetCy = pos[1]
+    const curCx = (v.xMin + v.xMax) / 2
+    const curCy = (v.yMin + v.yMax) / 2
+    const dx = targetCx - curCx
+    const dy = targetCy - curCy
+
+    /* 【死区】目标移动极小时不平移，避免每帧都触发 setOption 造成画面抖动 */
+    const DEAD_ZONE_M = 2
+    if (Math.abs(dx) < DEAD_ZONE_M && Math.abs(dy) < DEAD_ZONE_M) return
+
+    viewRange.value = {
+      xMin: v.xMin + dx, xMax: v.xMax + dx,
+      yMin: v.yMin + dy, yMax: v.yMax + dy,
+    }
+    applyView()
+    return
+  }
+
+  /* 非跟随模式：目标逼近边缘时微调平移（不缩放）。 */
   const sel = targets.find((t) => t.global_track_id === props.selectedTargetId) || targets[0]
   if (!sel || sel.east_m == null || sel.north_m == null) return
   const v = viewRange.value
@@ -4500,6 +5155,7 @@ const clockNote = computed(() => {
       :grid-bottom="gridFor().bottom"
       :paused="paused"
       :time-ms="(snapshot as any)?.time_ms ?? 0"
+      @report-target-pos="onUnderTargetPos"
     />
     </div>
     <div ref="el" class="ws-chart"></div>
@@ -4583,6 +5239,7 @@ const clockNote = computed(() => {
       :paused="paused"
       :targets="targetAnchors"
       :selected-target-id="selectedTargetId"
+      :show-coverage="layers.coverage"
     />
 
     <!-- 接地阴影层：位于地面空间，贴在倾斜后的地面/水面上，
@@ -4749,11 +5406,25 @@ const clockNote = computed(() => {
       <span class="ws-chart-clock">{{ clockNote }}</span>
     </div>
     <div class="ws-chart-legend">
-      <span><i class="sw fused"></i>统一航迹</span>
-      <span><i class="sw radar"></i>雷达源点迹</span>
-      <span><i class="sw ais"></i>AIS源点迹</span>
-      <span v-if="!isUnder"><i class="sw ring"></i>距离环（1/2/3公里）</span>
-      <span v-else><i class="sw time"></i>时间标记 30秒</span>
+      <!--
+        图例按域区分：
+        · 水面 —— 统一航迹 / 雷达源点迹 / AIS源点迹 / 距离环；
+        · 水下 —— 融合航迹 / 声纳源点迹 / 声纳覆盖。
+        两个域的「源点迹」来源不同（雷达·AIS vs 声纳），
+        图例必须说清楚，否则用户对不上画面。
+      -->
+      <template v-if="!isUnder">
+        <span><i class="sw fused"></i>统一航迹</span>
+        <span><i class="sw radar"></i>雷达源点迹</span>
+        <span><i class="sw ais"></i>AIS源点迹</span>
+        <span><i class="sw ring"></i>距离环（1/2/3公里）</span>
+      </template>
+      <template v-else>
+        <span><i class="sw fused"></i>融合航迹</span>
+        <span><i class="sw sonar-src"></i>声纳源点迹</span>
+        <span><i class="sw sonar"></i>声纳覆盖</span>
+        <span><i class="sw time"></i>时间标记 30秒</span>
+      </template>
       <!--
         传感器图例（仅斜视水面模式）。
 
@@ -5440,6 +6111,9 @@ const clockNote = computed(() => {
 .sw.ais { background: repeating-linear-gradient(90deg, #3ef3a3 0 2px, transparent 2px 6px); }
 .sw.ring { background: transparent; border: 1px dashed #155a7a; height: 10px; width: 10px; border-radius: 50%; }
 .sw.time { background: #3d7ea6; height: 6px; width: 6px; border-radius: 50%; }
+/* 水下域图例：声纳源点迹（细虚线）/ 声纳覆盖（波纹圈） */
+.sw.sonar-src { background: repeating-linear-gradient(90deg, #7fd8f0 0 3px, transparent 3px 7px); }
+.sw.sonar { background: transparent; border: 1px solid rgba(127,216,240,.55); height: 10px; width: 10px; border-radius: 50%; box-shadow: 0 0 5px rgba(127,216,240,.4); }
 /* 传感器图例色块：与 SceneSensorsV2 的主色严格一致 */
 .sw.sen-radar { background: linear-gradient(90deg, #ff8a5a, rgba(255,107,90,.15)); height: 8px; box-shadow: 0 0 6px rgba(255,138,90,.55); }
 .sw.sen-ais { background: linear-gradient(90deg, #4fe07a, rgba(79,224,122,.15)); height: 8px; box-shadow: 0 0 6px rgba(79,224,122,.55); }

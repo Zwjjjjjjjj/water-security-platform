@@ -14,8 +14,14 @@
 所以每个转换器都有对应的往返校验（`scripts/verify_contract_roundtrip.py`）。
 """
 
+from .assoc_rules import (
+    DEFAULT_RULES,
+    AssocStateRules,
+    get_rules,
+    load_rules_file,
+)
 from .bias import (
-    CALIBRATIONS,
+    DEFAULT_CALIBRATION,
     BiasCalibration,
     get_calibration,
     load_calibration_file,
@@ -27,6 +33,7 @@ from .bundle_builder import (
     load_association,
     load_backend_tracks,
     load_frontend_meta,
+    load_registry,
 )
 from .coordinates import (
     clamp_uv,
@@ -36,23 +43,38 @@ from .coordinates import (
     uv_to_enu,
 )
 from .id_map import IdMap, build_id_map
+from .underwater_assoc import (
+    UnderwaterAssocConfig,
+    UnderwaterAssocResult,
+    anonymize_local_tracks,
+    run_underwater_association,
+)
 
 __all__ = [
-    "CALIBRATIONS",
+    "DEFAULT_CALIBRATION",
+    "DEFAULT_RULES",
+    "AssocStateRules",
     "BiasCalibration",
     "DatasetPaths",
     "IdMap",
+    "UnderwaterAssocConfig",
+    "UnderwaterAssocResult",
+    "anonymize_local_tracks",
     "build_bundle",
     "build_id_map",
     "clamp_uv",
     "enu_to_image",
     "enu_to_uv",
     "get_calibration",
+    "get_rules",
     "image_to_enu",
     "load_association",
     "load_calibration_file",
     "load_backend_tracks",
     "load_frontend_meta",
+    "load_registry",
+    "load_rules_file",
     "rotate_enu",
+    "run_underwater_association",
     "uv_to_enu",
 ]

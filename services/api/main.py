@@ -14,12 +14,15 @@
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from contextlib import asynccontextmanager
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from .adapters.bundle_builder import build_bundle
 from .config import registry
 from .routers import snapshot, system
 
@@ -51,8 +54,55 @@ async def lifespan(app: FastAPI):
         )
     else:
         logger.info("默认数据集：%s", default)
+
+    # ---------------------------------------------------------------------
+    # 预热（阶段二）
+    # ---------------------------------------------------------------------
+    #
+    # 【为什么需要预热】
+    # 水下 N 元关联的簇搜索要遍历三声纳两两代价，约 15~20 s。
+    # 若等到前端第一次请求才现算，前端会**卡在「加载中」20 秒**，
+    # 看起来像服务挂了。
+    #
+    # 关联结论与回放时刻无关（离线批处理），
+    # 所以启动时算一次、缓存起来，之后所有请求都是毫秒级。
+    #
+    # 【为什么不阻塞启动】
+    # 预热跑在后台线程里 —— 服务**立刻**可以接收请求，
+    # 只是前几十秒内水下簇还是空的。
+    # 前端拿到空簇会明确显示「水下无关联结果」，
+    # 而不是卡住或显示假数据。
+    #
+    # 【预热失败不阻断启动】
+    # 水下引擎依赖缺失不该让整个 API 起不来。
+    threading.Thread(
+        target=_warmup,
+        args=(default,),
+        name="bundle-warmup",
+        daemon=True,
+    ).start()
+
     yield
     logger.info("服务已关闭")
+
+
+def _warmup(dataset: Optional[str]) -> None:
+    """预热 bundle 组装（含水下 N 元关联）。"""
+    if not dataset:
+        return
+    t0 = time.time()
+    try:
+        bundle = build_bundle(registry.paths(dataset), 45000)
+        uw = (bundle.get("association") or {}).get("underwater") or {}
+        logger.info(
+            "预热完成（%.1f s）：tracks=%d fused=%d 水下簇=%d",
+            time.time() - t0,
+            len(bundle.get("tracks") or []),
+            len(bundle.get("fused") or []),
+            len(uw.get("clusters") or []),
+        )
+    except Exception as exc:  # pragma: no cover - 预热失败不阻断启动
+        logger.warning("预热失败（不影响服务启动）：%s", exc)
 
 
 app = FastAPI(

@@ -23,10 +23,12 @@
             :snapshot="snapshot"
             :selected-target-id="store.selectedTargetId"
             :layers="store.layers"
+            :track-highlight-id="store.trackHighlightId"
             :follow="store.follow"
             :paused="!store.playing"
             :mode="store.mode"
             @select-target="store.select($event)"
+            @update:follow="onSceneFollowChange"
           />
           <div v-else-if="error" id="error">{{ error }}</div>
           <div v-else class="ws-loading">场景加载中…</div>
@@ -249,6 +251,19 @@ function resetSceneScale() {
 }
 function switchWater() {
   store.setMode(store.mode === 'underwater' ? 'surface' : 'underwater')
+}
+
+/**
+ * 场景内取景模式变化 → 同步到 store 的「目标跟随」开关。
+ *
+ * 【为什么需要】
+ * 「目标跟随」有两个入口：顶部操作条的开关、场景右上角缩放面板的「跟随」按钮。
+ * 它们控制的是同一件事，必须状态一致 ——
+ * 否则用户在场景里点了「跟随」，顶部开关还显示未开启，
+ * 用户无从判断当前到底跟没跟。
+ */
+function onSceneFollowChange(v: boolean) {
+  store.follow = v
 }
 
 /**

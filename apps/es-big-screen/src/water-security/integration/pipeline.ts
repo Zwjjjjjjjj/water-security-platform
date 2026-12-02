@@ -667,6 +667,41 @@ export function buildAlignModule(data: any, timeMs: number): AlignModule {
 
 export type AssocState = 'confirmed' | 'pending' | 'unlinked'
 
+/**
+ * 关联域。
+ *
+ * 【为什么必须分域，而不能把所有源混在一起两两配对】
+ *
+ * 水面与水下是**两套完全不同的关联问题**：
+ *
+ *   水面（surface）—— **异构多源融合**。
+ *     AIS（被动报文）、雷达（主动照射）、光电（光电凝视）
+ *     三者测量的物理量、量纲、误差特性、观测频率都不同，
+ *     属于典型的**异构多源航迹关联**。
+ *
+ *   水下（underwater）—— **同构多声纳融合**。
+ *     多个声纳阵（多波束/侧扫）测的都是**同一种物理量**
+ *     （距离 + 方位），量纲一致、误差同构，
+ *     属于**同构多传感器 N 元关联**（N-partite cluster）。
+ *
+ * 把两者混在一起做「两两最近邻配对」有三个硬伤：
+ *   1. 水面 AIS 只有 3 个点、雷达有 282 个点，采样密度差近百倍，
+ *      混算出来的代价根本没有可比性；
+ *   2. 水下的多声纳关联本质是 **N 元组**（一个声纳一条航迹，
+ *      聚成一簇），两两配对表达不了「三簇声纳看到同一个目标」；
+ *   3. 跨域配对毫无意义 —— 声纳看不到水面上的船，
+ *      雷达也看不到水下的蛙人，代价再低也是噪声。
+ *
+ * 因此本模块**按域分治**：两个域各自用各自正确的关联模型。
+ */
+export type AssocDomain = 'surface' | 'underwater'
+
+/** 水面域参与关联的感知源（异构三源） */
+export const SURFACE_ASSOC_KINDS = ['ais', 'radar', 'eo'] as const
+
+/** 水下域参与关联的感知源（同构多声纳） */
+export const UNDERWATER_ASSOC_KINDS = ['sonar'] as const
+
 export interface Candidate {
   /** 源航迹 A */
   a: { sourceId: string; kind: string }
@@ -682,6 +717,33 @@ export interface Candidate {
   state: AssocState
   /** 归属的全局编号 */
   globalId: string | null
+  /** 所属关联域 */
+  domain: AssocDomain
+}
+
+/**
+ * 水下 N 元关联簇（多声纳联合观测到同一水下目标）。
+ *
+ * 【与水面配对的本质区别】
+ * 水面是「两两配对」（AIS↔雷达、雷达↔光电…），
+ * 水下是「**簇级**关联」：
+ * 每一簇里**每个声纳恰好一条航迹**，指向同一个水下目标。
+ * 簇的平均代价 = 簇内各声纳两两代价的均值，
+ * 这正是后端 `n_partite_association.py` 的 N-partite 语义。
+ */
+export interface UnderwaterCluster {
+  /** 簇编号（对应水下全局目标 U00x） */
+  globalId: string
+  /** 簇内成员：声纳编号 → 该声纳的局部航迹编号 */
+  members: { sourceId: string; trackId: string }[]
+  /** 簇内两两代价 */
+  pairCosts: { a: string; b: string; cost: number }[]
+  /** 簇平均代价（0~1） */
+  meanCost: number
+  /** 通过门限的比例（0~1） */
+  passRatio: number
+  /** 簇状态 */
+  state: AssocState
 }
 
 export interface AssocModule {
@@ -708,7 +770,51 @@ export interface AssocModule {
   pending: Candidate[]
   /** 未关联的源航迹 */
   unlinked: { sourceId: string; kind: string; label: string; count: number }[]
+  /**
+   * 水面域的三源关联结果（AIS / 雷达 / 光电）。
+   *
+   * 【为什么要单独拆出来】
+   * 水面是**异构三源关联**：三类传感器两两之间都可能配对
+   *（AIS↔雷达、雷达↔光电、AIS↔光电），
+   * 且这三种配对的**物理意义不同**（协方差交叉验证 vs 独立互补观测）。
+   * 用一个扁平的 `candidates` 列表表达，界面上就没法
+   * 按「水面/水下」分开呈现。
+   */
+  surface: AssocDomainResult
+  /**
+   * 水下域的多声纳 N 元关联结果。
+   *
+   * 【与 surface 的区别】
+   * 水下是**同构多声纳簇级关联**：每一簇含每个声纳各一条航迹，
+   * 用 `clusters` 表达，而不是两两配对。
+   */
+  underwater: AssocDomainResult
   hasData: boolean
+}
+
+/** 单个关联域的计算结果 */
+export interface AssocDomainResult {
+  /** 该域是否有数据 */
+  hasData: boolean
+  /** 该域的全局目标（按域过滤后的 tracks） */
+  tracks: AssocModule['tracks']
+  /** 该域的候选配对 */
+  candidates: Candidate[]
+  /** 已确认配对 */
+  confirmed: Candidate[]
+  /** 待确认配对 */
+  pending: Candidate[]
+  /** 未关联的源航迹 */
+  unlinked: { sourceId: string; kind: string; label: string; count: number }[]
+  /** 三态计数 */
+  counts: { confirmed: number; pending: number; unlinked: number }
+  /** 该域参与的感知源类型 */
+  kinds: string[]
+  /**
+   * 水下域专有：N 元关联簇（多声纳联合观测同一目标）。
+   * 水面域为空数组。
+   */
+  clusters: UnderwaterCluster[]
 }
 
 /**
@@ -732,14 +838,18 @@ const ASSOC_CONFIRM_COST = 0.35
 /**
  * 计算「航迹关联」模块输出。
  *
- * 【关联算法】
- * 1. 对每一对**不同源**的航迹，取两者共同覆盖时段内、
- *    各自离「当前时刻」最近的样本，算空间距离与时间差。
- * 2. 代价 = 0.7×空间项 + 0.3×时间项。
- * 3. 已在同一全局目标下的源航迹对 → **已确认**（数据层面已关联）。
- * 4. 代价 < 阈值但**不在**同一全局目标下 → **待确认**（算法认为可能是同一目标，
- *    但数据未确认）。这正是设计稿里「待确认」的来源。
- * 5. 该源航迹若未参与任何已确认/待确认配对 → **未关联**。
+ * 【按域分治 —— 两个域用两套关联模型】
+ *
+ *   水面（surface）—— **异构三源融合**
+ *     AIS（被动报文）/ 雷达（主动照射）/ 光电（光电凝视）
+ *     三者量纲与误差特性不同 → 两两配对 + 全局目标编号。
+ *
+ *   水下（underwater）—— **同构多声纳融合**
+ *     多个声纳阵测的都是「距离 + 方位」，量纲一致 → **N 元簇级**关联。
+ *
+ * 【跨域配对为什么必须禁止】
+ * 声纳看不见水面上的船，雷达也看不见水下的蛙人。
+ * 跨域配对的代价再低也只是噪声，还会把「待确认」列表污染成一片假警报。
  */
 export function buildAssocModule(data: any, timeMs: number): AssocModule {
   const tracks = data?.tracks?.items ?? []
@@ -753,6 +863,24 @@ export function buildAssocModule(data: any, timeMs: number): AssocModule {
   }
   const targetDomain: Record<string, string> = {}
   for (const t of targets) targetDomain[t.global_track_id] = t.domain ?? 'surface'
+
+  /* ------------------------------------------------------------------
+   * 【阶段二：优先读后端关联结果，不再自算】
+   *
+   * API 模式（`VITE_USE_API=1`）下，`data.assoc_backend` 带着后端算好的
+   * 候选对与三态 —— 那是**唯一可信**的口径：
+   *   · 代价与门限由后端算法判定（含偏差补偿）；
+   *   · Hungarian 指派结果由后端给出；
+   *   · 三态映射由 `config/assoc_state_rules.json` 决定。
+   *
+   * 前端若再算一遍，就会出现「界面说未关联、后端说已确认」的矛盾 ——
+   * 这正是整个整合方案要消除的问题。
+   *
+   * 离线模式（`VITE_USE_API=0`）没有后端结果，才走下面的自算分支。
+   * ------------------------------------------------------------------ */
+  if (data?.assoc_backend) {
+    return buildAssocModuleFromBackend(data, data.assoc_backend, deviceKind, deviceLabel, targetDomain)
+  }
 
   /* 收集所有源航迹 */
   interface SrcTrack {
@@ -776,79 +904,190 @@ export function buildAssocModule(data: any, timeMs: number): AssocModule {
   }
 
   /**
+   * 取两条航迹「时间上最接近」的一对样本，算空间距离与时间差。
+   *
    * 【为什么用「最近邻」而不是「各自最新一条」来算配对】
-   * 各源采样密度差几十倍（AIS 3 点 vs 雷达 123 点）。
+   * 各源采样密度差几十倍（AIS 3 点 vs 雷达 282 点）。
    * 若都取「各自最新一条」，两条样本可能相隔几十秒，
    * 空间距离里混进了**目标自身在这几十秒里走过的距离**，
    * 代价算出来必然很大，「已确认」一个都没有。
    *
    * 正确做法：取两条航迹**时间上最接近**的那一对样本，
    * 这才对应「两个传感器几乎同时看到同一物体」的时刻。
+   *
+   * 【为什么配对用全量样本，而不是「截至当前时刻」的样本】
+   * 航迹关联是**离线批处理**环节：
+   * 它要在整段回放数据上把各源的航迹配成统一目标编号，
+   * 配好之后回放时只是把已配好的结果「放出来」。
+   *
+   * 若这里只取「≤ 当前时刻」的样本，
+   * 45 秒时 AIS 还没开始出点（T001 的 AIS 首个样本在 163 s），
+   * 于是「已确认」一个都没有 —— 界面全是 0，看起来像功能坏了。
+   *
+   * 所以：**配对用全量样本，画航迹用截至当前时刻的样本**。
    */
-  const candidates: Candidate[] = []
-  for (let i = 0; i < srcTracks.length; i++) {
-    for (let j = i + 1; j < srcTracks.length; j++) {
-      const A = srcTracks[i]
-      const B = srcTracks[j]
-      if (A.sourceId === B.sourceId) continue
-      if (targetDomain[A.globalId] !== targetDomain[B.globalId]) continue
+  function pairCost(
+    A: SrcTrack,
+    B: SrcTrack,
+  ): { dist: number; dt: number; cost: number } | null {
+    const aS = A.samples
+    const bS = B.samples
+    if (!aS.length || !bS.length) return null
 
-      /**
-       * 【为什么配对用全量样本，而不是「截至当前时刻」的样本】
-       *
-       * 航迹关联是**离线批处理**环节：
-       * 它要在整段回放数据上把各源的航迹配成统一目标编号，
-       * 配好之后回放时只是把已配好的结果「放出来」。
-       *
-       * 若这里只取「≤ 当前时刻」的样本，
-       * 45 秒时 AIS 还没开始出点（T001 的 AIS 首个样本在 163 s），
-       * 于是「已确认」一个都没有 —— 界面全是 0，看起来像功能坏了。
-       *
-       * 所以：**配对用全量样本，画航迹用截至当前时刻的样本**。
-       */
-      const aS = A.samples
-      const bS = B.samples
-      if (!aS.length || !bS.length) continue
-
-      /* 时间上最接近的一对样本 */
-      let bestA: any = null
-      let bestB: any = null
-      let bestDt = Infinity
-      for (const sa of aS) {
-        for (const sb of bS) {
-          const dt = Math.abs(sa.time_ms - sb.time_ms)
-          if (dt < bestDt) {
-            bestDt = dt
-            bestA = sa
-            bestB = sb
-          }
+    /* 时间上最接近的一对样本 */
+    let bestA: any = null
+    let bestB: any = null
+    let bestDt = Infinity
+    for (const sa of aS) {
+      for (const sb of bS) {
+        const dt = Math.abs(sa.time_ms - sb.time_ms)
+        if (dt < bestDt) {
+          bestDt = dt
+          bestA = sa
+          bestB = sb
         }
       }
-      if (!bestA || !bestB) continue
+    }
+    if (!bestA || !bestB) return null
 
-      const dist = Math.hypot(
-        (bestA.east_m ?? 0) - (bestB.east_m ?? 0),
-        (bestA.north_m ?? 0) - (bestB.north_m ?? 0),
-      )
-      const dt = Math.abs(bestB.time_ms - bestA.time_ms)
-      if (!Number.isFinite(dist)) continue
+    const dist = Math.hypot(
+      (bestA.east_m ?? 0) - (bestB.east_m ?? 0),
+      (bestA.north_m ?? 0) - (bestB.north_m ?? 0),
+    )
+    const dt = Math.abs(bestB.time_ms - bestA.time_ms)
+    if (!Number.isFinite(dist)) return null
 
-      const cost =
-        COST_W_DIST * Math.min(1, dist / DIST_NORM_M) + COST_W_DT * Math.min(1, dt / 2000)
+    const cost =
+      COST_W_DIST * Math.min(1, dist / DIST_NORM_M) + COST_W_DT * Math.min(1, dt / 2000)
+    return { dist, dt, cost }
+  }
 
-      const sameGlobal = A.globalId === B.globalId
-      candidates.push({
-        a: { sourceId: A.sourceId, kind: A.kind },
-        b: { sourceId: B.sourceId, kind: B.kind },
-        dist,
-        dt,
-        cost,
-        state: sameGlobal ? 'confirmed' : cost < ASSOC_CONFIRM_COST ? 'pending' : 'unlinked',
-        globalId: sameGlobal ? A.globalId : null,
+  /* ---------------- 水面域：异构三源两两配对 ---------------- */
+  /**
+   * 【为什么水面要「两两配对」】
+   * AIS / 雷达 / 光电是**异构**三源：每一对之间都可能观测到同一目标，
+   * 且三种配对的物理意义不同（AIS↔雷达 = 协方差交叉验证，
+   * 雷达↔光电 = 独立互补观测，AIS↔光电 = 被动报文与凝视互证）。
+   * 因此用「两两配对 + 全局编号」表达最贴切。
+   */
+  const surfaceSrc = srcTracks.filter(
+    (st) =>
+      targetDomain[st.globalId] !== 'underwater' &&
+      (SURFACE_ASSOC_KINDS as readonly string[]).includes(st.kind),
+  )
+
+  /* ---------------- 水下域：同构多声纳 N 元簇级关联 ---------------- */
+  /**
+   * 【为什么水下要用「簇」而不是「两两配对」】
+   * 多个声纳阵测的都是「距离 + 方位」——**同一种物理量、同构**。
+   * 它们对同一个水下目标的观测应当聚成**一簇**，
+   * 每簇含**每个声纳各一条**局部航迹。
+   * 这正是后端 `n_partite_association.py` 的 N-partite 语义：
+   *   簇代价 = 簇内两两代价的均值（mean_cost）
+   *   门限比例 = 通过门限的配对占比（pair_pass_ratio）
+   */
+  const underSrc = srcTracks.filter(
+    (st) =>
+      targetDomain[st.globalId] === 'underwater' &&
+      (UNDERWATER_ASSOC_KINDS as readonly string[]).includes(st.kind),
+  )
+
+  /**
+   * 生成一个域内的候选配对。
+   *
+   * 【三态口径】
+   *   已确认 —— 两源已在同一全局目标下（数据层面已关联）
+   *   待确认 —— 代价低于阈值但**不在**同一全局目标下
+   *             （算法建议是同一目标，需人工确认）
+   *   未关联 —— 代价高于阈值的配对
+   */
+  function buildCandidates(list: SrcTrack[], domain: AssocDomain): Candidate[] {
+    const out: Candidate[] = []
+    for (let i = 0; i < list.length; i++) {
+      for (let j = i + 1; j < list.length; j++) {
+        const A = list[i]
+        const B = list[j]
+        if (A.sourceId === B.sourceId) continue
+
+        const m = pairCost(A, B)
+        if (!m) continue
+
+        const sameGlobal = A.globalId === B.globalId
+        out.push({
+          a: { sourceId: A.sourceId, kind: A.kind },
+          b: { sourceId: B.sourceId, kind: B.kind },
+          dist: m.dist,
+          dt: m.dt,
+          cost: m.cost,
+          state: sameGlobal ? 'confirmed' : m.cost < ASSOC_CONFIRM_COST ? 'pending' : 'unlinked',
+          globalId: sameGlobal ? A.globalId : null,
+          domain,
+        })
+      }
+    }
+    out.sort((x, y) => x.cost - y.cost)
+    return out
+  }
+
+  const surfaceCandidates = buildCandidates(surfaceSrc, 'surface')
+
+  /**
+   * 水下簇的构建。
+   *
+   * 按**水下目标**分组：该目标被哪些声纳看到 → 这些声纳各出一条局部航迹 →
+   * 组成一簇。簇内两两代价的均值即簇代价。
+   *
+   * 【为什么按目标分组而不是按声纳分组】
+   * 簇的语义是「多个声纳联合观测到**同一个**水下目标」，
+   * 所以天然以目标为中心。声纳只是簇里的成员。
+   */
+  const clusters: UnderwaterCluster[] = []
+  {
+    /* 水下目标 → 各声纳的局部航迹 */
+    const targetSonars = new Map<string, Map<string, SrcTrack>>()
+    for (const st of underSrc) {
+      const m = targetSonars.get(st.globalId) ?? new Map<string, SrcTrack>()
+      m.set(st.sourceId, st)
+      targetSonars.set(st.globalId, m)
+    }
+
+    for (const [gid, sonarMap] of targetSonars) {
+      const members = [...sonarMap.keys()].sort()
+      if (members.length < 2) continue
+
+      /* 簇内两两代价 */
+      const pairCosts: { a: string; b: string; cost: number }[] = []
+      for (let i = 0; i < members.length; i++) {
+        for (let j = i + 1; j < members.length; j++) {
+          const A = sonarMap.get(members[i])!
+          const B = sonarMap.get(members[j])!
+          const m = pairCost(A, B)
+          if (!m) continue
+          pairCosts.push({ a: members[i], b: members[j], cost: m.cost })
+        }
+      }
+      if (!pairCosts.length) continue
+
+      const meanCost = pairCosts.reduce((a, p) => a + p.cost, 0) / pairCosts.length
+      const passRatio =
+        pairCosts.filter((p) => p.cost < ASSOC_CONFIRM_COST).length / pairCosts.length
+
+      clusters.push({
+        globalId: gid,
+        members: members.map((sourceId) => ({ sourceId, trackId: gid })),
+        pairCosts,
+        meanCost,
+        passRatio,
+        state: meanCost < ASSOC_CONFIRM_COST ? 'confirmed' : 'pending',
       })
     }
   }
-  candidates.sort((x, y) => x.cost - y.cost)
+  clusters.sort((x, y) => x.meanCost - y.meanCost)
+
+  const underCandidates = buildCandidates(underSrc, 'underwater')
+
+  /* ---------------- 汇总两个域 ---------------- */
+  const candidates = [...surfaceCandidates, ...underCandidates].sort((x, y) => x.cost - y.cost)
 
   /**
    * 【三态统计的口径】
@@ -859,38 +1098,86 @@ export function buildAssocModule(data: any, timeMs: number): AssocModule {
    * 另外单独统计**未参与任何配对的源航迹**（单源目标），
    * 它们没有配对对象，属于「未关联航迹」而不是「未关联配对」。
    */
-  const linked = new Set<string>()
-  for (const c of candidates) {
-    if (c.state === 'unlinked') continue
-    linked.add(c.a.sourceId)
-    linked.add(c.b.sourceId)
-  }
-  const unlinkedMap = new Map<string, { sourceId: string; kind: string; label: string; count: number }>()
-  for (const st of srcTracks) {
-    if (linked.has(st.sourceId)) continue
-    const e = unlinkedMap.get(st.sourceId) ?? {
-      sourceId: st.sourceId,
-      kind: st.kind,
-      label: st.label,
-      count: 0,
+  function collectUnlinked(
+    list: SrcTrack[],
+    cands: Candidate[],
+  ): { sourceId: string; kind: string; label: string; count: number }[] {
+    const linked = new Set<string>()
+    for (const c of cands) {
+      if (c.state === 'unlinked') continue
+      linked.add(c.a.sourceId)
+      linked.add(c.b.sourceId)
     }
-    e.count += 1
-    unlinkedMap.set(st.sourceId, e)
+    const map = new Map<string, { sourceId: string; kind: string; label: string; count: number }>()
+    for (const st of list) {
+      if (linked.has(st.sourceId)) continue
+      const e = map.get(st.sourceId) ?? {
+        sourceId: st.sourceId,
+        kind: st.kind,
+        label: st.label,
+        count: 0,
+      }
+      e.count += 1
+      map.set(st.sourceId, e)
+    }
+    return [...map.values()].sort((a, b) => b.count - a.count)
   }
 
-  return {
-    tracks: tracks.map((tr) => ({
-      globalId: tr.global_track_id,
-      domain: targetDomain[tr.global_track_id] ?? 'surface',
-      sources: (tr.source_tracks ?? []).map((st: any) => ({
-        sourceId: st.source_id,
-        kind: deviceKind[st.source_id] ?? 'radar',
-        label: deviceLabel[st.source_id] ?? st.source_id,
-        pts: (st.samples ?? [])
-          .filter((s: any) => s.time_ms <= timeMs)
-          .map((s: any) => ({ east: s.east_m, north: s.north_m, timeMs: s.time_ms })),
-      })),
+  const allTracks = tracks.map((tr) => ({
+    globalId: tr.global_track_id,
+    domain: targetDomain[tr.global_track_id] ?? 'surface',
+    sources: (tr.source_tracks ?? []).map((st: any) => ({
+      sourceId: st.source_id,
+      kind: deviceKind[st.source_id] ?? 'radar',
+      label: deviceLabel[st.source_id] ?? st.source_id,
+      pts: (st.samples ?? [])
+        .filter((s: any) => s.time_ms <= timeMs)
+        .map((s: any) => ({ east: s.east_m, north: s.north_m, timeMs: s.time_ms })),
     })),
+  }))
+
+  function domainResult(
+    domain: AssocDomain,
+    kinds: string[],
+    srcList: SrcTrack[],
+    cands: Candidate[],
+    cl: UnderwaterCluster[],
+  ): AssocDomainResult {
+    const domTracks = allTracks.filter((t) => t.domain === domain)
+    return {
+      hasData: srcList.length > 0,
+      tracks: domTracks,
+      candidates: cands,
+      confirmed: cands.filter((c) => c.state === 'confirmed'),
+      pending: cands.filter((c) => c.state === 'pending'),
+      unlinked: collectUnlinked(srcList, cands),
+      counts: {
+        confirmed: cands.filter((c) => c.state === 'confirmed').length,
+        pending: cands.filter((c) => c.state === 'pending').length,
+        unlinked: cands.filter((c) => c.state === 'unlinked').length,
+      },
+      kinds,
+      clusters: cl,
+    }
+  }
+
+  const surface = domainResult(
+    'surface',
+    [...SURFACE_ASSOC_KINDS],
+    surfaceSrc,
+    surfaceCandidates,
+    [],
+  )
+  const underwater = domainResult(
+    'underwater',
+    [...UNDERWATER_ASSOC_KINDS],
+    underSrc,
+    underCandidates,
+    clusters,
+  )
+
+  return {
+    tracks: allTracks,
     candidates,
     counts: {
       confirmed: candidates.filter((c) => c.state === 'confirmed').length,
@@ -899,8 +1186,193 @@ export function buildAssocModule(data: any, timeMs: number): AssocModule {
     },
     confirmed: candidates.filter((c) => c.state === 'confirmed'),
     pending: candidates.filter((c) => c.state === 'pending'),
-    unlinked: [...unlinkedMap.values()].sort((a, b) => b.count - a.count),
+    unlinked: [...surface.unlinked, ...underwater.unlinked].sort((a, b) => b.count - a.count),
+    surface,
+    underwater,
     hasData: srcTracks.length > 0,
+  }
+}
+
+/**
+ * 从后端关联结果构造关联模块（阶段二主路径）。
+ *
+ * 【为什么不再自算】
+ * 前端原本的 `pairCost()` 用「空间 70% + 时间 30%」的简化公式，
+ * 与后端 `associate.py` 的门限 + Hungarian 指派完全是两套东西。
+ * 两套算法并存时，界面上的三态不可信。
+ * 阶段二起，API 模式下一律读后端结果。
+ *
+ * 【字段映射 —— 契约 → 前端】
+ * | 契约 Candidate        | 前端 Candidate                          |
+ * |-----------------------|-----------------------------------------|
+ * | `a.source_id`         | `a.sourceId`                            |
+ * | `a.kind`              | `a.kind`                                |
+ * | `dist`                | `dist`（米）                            |
+ * | `dt`                  | `dt`（毫秒）                            |
+ * | `cost`                | `cost`（0~1）                           |
+ * | `state`               | `state`                                 |
+ * | `global_id`           | `globalId`                              |
+ * | `domain`              | `domain`                                |
+ *
+ * 【代价为 null 怎么办】
+ * 后端目前输出 `cost: null`（accepted/rejected CSV 里没有归一化代价列，
+ * 只有 `median_m` 等物理量）。前端界面要显示代价数字，
+ * 这里按**距离归一化**给出可读值：`min(1, dist / 归一化尺度)`。
+ * 归一化尺度取后端门限的量级（水面 300 m），与旧前端 `DIST_NORM_M` 一致。
+ * 这不是「重算关联」—— 只影响数字显示，不影响任何判定。
+ */
+function buildAssocModuleFromBackend(
+  data: any,
+  assoc: any,
+  deviceKind: Record<string, string>,
+  deviceLabel: Record<string, string>,
+  targetDomain: Record<string, string>,
+): AssocModule {
+  const tracks = data?.tracks?.items ?? []
+  const targets = data?.targets?.items ?? []
+
+  /** 目标 → 各源点迹（画连线用） */
+  const allTracks = tracks.map((tr: any) => ({
+    globalId: tr.global_track_id,
+    domain: targetDomain[tr.global_track_id] ?? 'surface',
+    sources: (tr.source_tracks ?? []).map((st: any) => ({
+      sourceId: st.source_id,
+      kind: deviceKind[st.source_id] ?? 'radar',
+      label: deviceLabel[st.source_id] ?? st.source_id,
+      pts: (st.samples ?? [])
+        .filter((s: any) => s.time_ms <= (data?.time_ms ?? Number.MAX_SAFE_INTEGER))
+        .map((s: any) => ({ east: s.east_m, north: s.north_m, timeMs: s.time_ms })),
+    })),
+  }))
+
+  /** 后端某域 → 前端域结果 */
+  function domainFromBackend(
+    domain: 'surface' | 'underwater',
+    kinds: string[],
+    raw: any,
+  ): AssocDomainResult {
+    const domTracks = allTracks.filter((t: any) => t.domain === domain)
+    const candidates: Candidate[] = (raw?.candidates ?? []).map((c: any) => {
+      const dist = typeof c.dist === 'number' ? c.dist : null
+      const cost =
+        typeof c.cost === 'number'
+          ? c.cost
+          : dist != null
+            ? Math.min(1, dist / 300)
+            : null
+      return {
+        a: { sourceId: c.a?.source_id ?? '', kind: c.a?.kind ?? 'radar' },
+        b: { sourceId: c.b?.source_id ?? '', kind: c.b?.kind ?? 'radar' },
+        dist: dist ?? 0,
+        dt: typeof c.dt === 'number' ? c.dt : 0,
+        cost: cost ?? 1,
+        state: (c.state ?? 'unlinked') as AssocState,
+        globalId: c.global_id ?? null,
+        domain,
+      }
+    })
+
+    const confirmed = candidates.filter((c) => c.state === 'confirmed')
+    const pending = candidates.filter((c) => c.state === 'pending')
+
+    /* 未参与任何配对的源航迹 */
+    const linked = new Set<string>()
+    for (const c of candidates) {
+      if (c.state === 'unlinked') continue
+      linked.add(c.a.sourceId)
+      linked.add(c.b.sourceId)
+    }
+    const unlinkedMap = new Map<
+      string,
+      { sourceId: string; kind: string; label: string; count: number }
+    >()
+    for (const t of domTracks) {
+      for (const s of t.sources) {
+        if (linked.has(s.sourceId)) continue
+        const e =
+          unlinkedMap.get(s.sourceId) ??
+          {
+            sourceId: s.sourceId,
+            kind: s.kind,
+            label: s.label,
+            count: 0,
+          }
+        e.count += 1
+        unlinkedMap.set(s.sourceId, e)
+      }
+    }
+
+    /* 水下簇：后端给了就用后端的 */
+    //
+    // 【globalId 用哪个】
+    // 后端给的是「簇编号」`UW001` 与「展示编号」`display_id`（= U001）。
+    // 界面上「全局目标列」列的是 `U001`，
+    // 所以这里用 `display_id` 作为 `globalId` ——
+    // 否则簇那一栏写着 UW001、目标列写着 U001，同一个东西两个名字，
+    // 用户根本对不上。
+    const clusters: UnderwaterCluster[] = (raw?.clusters ?? []).map((c: any) => ({
+      globalId: c.display_id ?? c.global_id,
+      members: (c.members ?? []).map((m: any) => ({
+        sourceId: m.source_id ?? m.sourceId ?? '',
+        trackId: m.track_id ?? m.trackId ?? c.global_id,
+      })),
+      pairCosts: (c.pair_costs ?? []).map((p: any) => ({
+        a: p.a ?? '',
+        b: p.b ?? '',
+        cost: typeof p.cost === 'number' ? p.cost : 0,
+      })),
+      meanCost: typeof c.mean_cost === 'number' ? c.mean_cost : 0,
+      passRatio: typeof c.pass_ratio === 'number' ? c.pass_ratio : 0,
+      state: (c.state ?? 'pending') as AssocState,
+    }))
+
+    const counts = raw?.counts ?? {
+      confirmed: confirmed.length,
+      pending: pending.length,
+      unlinked: candidates.filter((c) => c.state === 'unlinked').length,
+    }
+
+    return {
+      hasData: !!raw?.has_data || candidates.length > 0,
+      tracks: domTracks,
+      candidates,
+      confirmed,
+      pending,
+      unlinked: [...unlinkedMap.values()].sort((a, b) => b.count - a.count),
+      counts: {
+        confirmed: counts.confirmed ?? 0,
+        pending: counts.pending ?? 0,
+        unlinked: counts.unlinked ?? 0,
+      },
+      kinds,
+      clusters,
+    }
+  }
+
+  const surface = domainFromBackend('surface', [...SURFACE_ASSOC_KINDS], assoc?.surface)
+  const underwater = domainFromBackend(
+    'underwater',
+    [...UNDERWATER_ASSOC_KINDS],
+    assoc?.underwater,
+  )
+  const candidates = [...surface.candidates, ...underwater.candidates].sort(
+    (x, y) => x.cost - y.cost,
+  )
+
+  return {
+    tracks: allTracks,
+    candidates,
+    counts: {
+      confirmed: surface.counts.confirmed + underwater.counts.confirmed,
+      pending: surface.counts.pending + underwater.counts.pending,
+      unlinked: surface.counts.unlinked + underwater.counts.unlinked,
+    },
+    confirmed: candidates.filter((c) => c.state === 'confirmed'),
+    pending: candidates.filter((c) => c.state === 'pending'),
+    unlinked: [...surface.unlinked, ...underwater.unlinked].sort((a, b) => b.count - a.count),
+    surface,
+    underwater,
+    hasData: candidates.length > 0 || targets.length > 0,
   }
 }
 

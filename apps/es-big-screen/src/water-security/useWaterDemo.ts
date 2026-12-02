@@ -2,6 +2,13 @@ import { ref, shallowRef, computed, onMounted, onBeforeUnmount, watch } from 'vu
 import { useWaterStore } from '@/store/water'
 import { loadDemoData, getDemoSnapshot, getScriptedState, formatTime, clampTime } from '@/water-security/integration/demo-engine.js'
 import {
+  USE_API,
+  API_UNAVAILABLE_MSG,
+  fetchHealth,
+  fetchSnapshot,
+} from '@/water-security/integration/api-client'
+import { adaptBundle } from '@/water-security/integration/store-adapter'
+import {
   DATASET_DURATION_MS,
   dataMsToEpoch,
   formatAbsolute,
@@ -84,14 +91,43 @@ function releaseLoop() {
   }
 }
 
-async function ensureData(assetBase: string) {
+/**
+ * 载入数据 —— 按开关选择数据源。
+ *
+ * 【两种模式】
+ * · `VITE_USE_API=1`（默认）—— 从后端 `/api/snapshot` 取统一契约数据包，
+ *   经 `store-adapter.ts` 适配成前端结构。算法结果以后端为准。
+ * · `VITE_USE_API=0` —— 读 `public/water-security/data/*.json` 静态文件
+ *   （离线演示 / 后端未部署时使用）。
+ *
+ * 【失败不静默降级】
+ * API 模式下若后端不可用，**直接报错**并显示「算法服务不可用」，
+ * 绝不偷偷退回静态数据 —— 那等于把两套算法的口径混在一起，
+ * 界面上的「已确认/待确认」就不可信了。
+ * （若确实需要离线演示，请显式设 `VITE_USE_API=0`。）
+ */
+async function ensureData(assetBase: string): Promise<any> {
   if (cached) return cached
   if (!loading) {
-    loading = loadDemoData(assetBase).then((d: any) => {
+    loading = (async () => {
+      if (!USE_API) {
+        const d = await loadDemoData(assetBase)
+        cached = d
+        dataRef.value = d
+        return d
+      }
+
+      /* ---- API 模式 ---- */
+      const health = await fetchHealth()
+      if (!health.default_dataset) {
+        throw new Error(`${API_UNAVAILABLE_MSG}：后端未发现任何可用数据集`)
+      }
+      const bundle = await fetchSnapshot(health.default_dataset, 0)
+      const d = adaptBundle(bundle)
       cached = d
       dataRef.value = d
       return d
-    })
+    })()
   }
   return loading
 }

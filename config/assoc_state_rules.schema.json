@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "关联三态映射规则",
+  "description": "accepted/rejected CSV → confirmed/pending/unlinked 的判定规则。reason 字符串按 priority 从小到大匹配，首个命中生效；未命中的 rejected 一律 unlinked。",
+  "type": "object",
+  "required": ["version", "accepted_state", "rejected_rules"],
+  "properties": {
+    "version": { "type": "string" },
+    "accepted_state": { "const": "confirmed" },
+    "default_rejected_state": { "enum": ["pending", "unlinked"] },
+    "rejected_rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["priority", "match", "state"],
+        "properties": {
+          "priority": { "type": "integer", "minimum": 0 },
+          "match": { "type": "string", "enum": ["exact", "prefix", "contains"] },
+          "value": { "type": "string" },
+          "state": { "enum": ["confirmed", "pending", "unlinked"] },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}

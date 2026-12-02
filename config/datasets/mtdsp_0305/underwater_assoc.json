@@ -1,0 +1,37 @@
+{
+  "$schema": "./underwater_assoc.schema.json",
+  "version": "1.0",
+  "note": "水下 N 元关联（多声纳簇）参数 —— 坐标单位为米（统一 ENU），时间单位为秒。本数据集与 services/two_sonar_association/config/n_sonar_association.json 的 DFKI 像素域仿真参数不同，故单列。",
+
+  "anchor_sensor_id": "S01",
+  "max_time_gap_s": 0.3,
+  "position_gate_m": 60.0,
+  "velocity_gate_mps": 15.0,
+  "heading_gate_deg": 60.0,
+  "mahalanobis_gate_threshold": 9.21,
+  "min_temporal_overlap_ratio": 0.3,
+  "min_gate_pass_ratio": 0.3,
+  "association_threshold": 0.6,
+
+  "position_threshold_m": 30.0,
+  "velocity_threshold_mps": 10.0,
+  "heading_threshold_deg": 45.0,
+  "mahalanobis_threshold": 5.0,
+
+  "position_var_m2": 25.0,
+
+  "pair_gate_soft_factor": 1.2,
+  "cluster_min_pair_pass_ratio": 0.7,
+  "max_clique_candidates": 256,
+
+  "cluster_confirm_cost": 0.35,
+  "cluster_pending_cost": 0.6,
+
+  "cost_weights": {
+    "wp": 0.35,
+    "wv": 0.25,
+    "wh": 0.15,
+    "wm": 0.15,
+    "wt": 0.1
+  }
+}

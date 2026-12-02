@@ -29,7 +29,92 @@
    四个模块的统计条于是全部叠在同一个位置，互相压着看不清。
    现在限定到 #screen > footer（大屏页脚），只影响真正的页脚。 */
 #screen>footer{position:absolute;bottom:7px;left:22px;font-size:12px;letter-spacing:2px;color:#406b8c}#error{position:absolute;inset:200px 350px;background:#041625;border:1px solid #d66;color:#ffcccc;z-index:20;padding:40px;white-space:pre-wrap;font-size:22px}.empty-state{color:#86a7b6;font-size:17px;padding:15px 5px}.sensor-label{font-size:17px;fill:#b5f3ff}.selected-bracket{filter:drop-shadow(0 0 5px #00ffe7)}
-.left-column>section:nth-child(1){flex:1.10}.left-column>section:nth-child(2){flex:.95}.left-column>section:nth-child(3){flex:1.35}.device-row{min-height:43px;padding:6px 12px;font-size:20px;line-height:28px}.target-row{min-height:44px;padding:7px 12px;font-size:20px;line-height:28px}.layer-row{padding:7px 11px;font-size:19px;line-height:26px}.compass-row img{width:88px;height:88px}.right-column>section:nth-child(1){flex:1.22}.right-column>section:nth-child(2){flex:1.5}.right-column>section:nth-child(3){flex:.88}.details-table{font-size:18px;line-height:24px}.details-table td{padding:3px 0}.detail-actions{margin-top:10px}.detail-actions button{padding:6px;font-size:16px}.sonar-view{aspect-ratio:480/285}.event-row{padding:7px 10px;margin-bottom:7px;min-height:54px}.event-row strong{font-size:18px;line-height:23px}.event-row small{font-size:12px;line-height:16px;margin-top:2px}
+/* ========== 左侧三栏的高度分配 ==========
+ *
+ * 【问题】
+ * 三个面板原本都用 `flex: <比例>` 按**内容**分配高度。
+ * 目标数量一多（实测 7 个），目标列表就把整列撑高，
+ * 底部的「监视图层」被挤出可视区（用户反馈：图层显示不全）。
+ *
+ * 【改法 —— 目标列表高度固定 + 内部滚动】
+ *   · 感知设备：吃掉剩余空间（flex:1 1 0），设备多时内部滚动
+ *   · 目标列表：**固定 300px**，目标多时内部滚动（用户需求）
+ *   · 监视图层：按内容取自然高度，永远完整可见
+ *
+ * 【关键 1：min-height:0】
+ * flex 子项默认 `min-height:auto`，即不会收缩到内容高度以下，
+ * 于是「滚动」永远不生效。三个面板都必须显式写 `min-height:0`。
+ *
+ * 【关键 2：父级要转成 flex 列】
+ * `.ws-panel-content` 的 `flex:1` 只有在父级是 flex 容器时才有意义，
+ * 否则它会退回 block 布局，内容区高度仍由内容撑开。
+ */
+.left-column>section:nth-child(1){flex:1 1 0;min-height:0}
+.left-column>section:nth-child(2){flex:0 0 300px;min-height:0}
+.left-column>section:nth-child(3){flex:0 0 auto;min-height:0}
+/* 目标列表面板本身要变成纵向 flex 容器，
+   否则内容区的 `flex:1` 无处生效（父级还是 block 布局）。 */
+.left-column>section:nth-child(2){display:flex;flex-direction:column}
+/* 感知设备面板同样改成纵向 flex：
+   设备数量也可能增长，若不滚动会把整列撑破。
+   （三个面板都设 min-height:0，flex 子项才允许收缩到基准以下） */
+.left-column>section:nth-child(1){display:flex;flex-direction:column}
+/* 监视图层：内容区可滚动（屏幕高度不足时的兜底；
+   正常情况下按内容取自然高度，不会出现滚动条） */
+.left-column>section:nth-child(3){display:flex;flex-direction:column}
+.left-column>section:nth-child(3) .ws-panel-content{
+  overflow-y:auto;overflow-x:hidden;min-height:0;flex:0 1 auto;
+  scrollbar-width:thin;scrollbar-color:#2f7ea8 rgba(0,0,0,.35);
+}
+.left-column>section:nth-child(3) .ws-panel-content::-webkit-scrollbar{width:8px}
+.left-column>section:nth-child(3) .ws-panel-content::-webkit-scrollbar-track{
+  background:rgba(0,0,0,.32);border-radius:4px}
+.left-column>section:nth-child(3) .ws-panel-content::-webkit-scrollbar-thumb{
+  background:linear-gradient(#2f8fbd,#14607f);border-radius:4px;
+  border:1px solid #0a3a52}
+.left-column>section:nth-child(1) .ws-panel-content{
+  overflow-y:auto;overflow-x:hidden;min-height:0;flex:1 1 auto;
+  scrollbar-width:thin;scrollbar-color:#2f7ea8 rgba(0,0,0,.35);
+}
+.left-column>section:nth-child(1) .ws-panel-content::-webkit-scrollbar{width:8px}
+.left-column>section:nth-child(1) .ws-panel-content::-webkit-scrollbar-track{
+  background:rgba(0,0,0,.32);border-radius:4px}
+.left-column>section:nth-child(1) .ws-panel-content::-webkit-scrollbar-thumb{
+  background:linear-gradient(#2f8fbd,#14607f);border-radius:4px;
+  border:1px solid #0a3a52}
+/* 目标列表：内容区滚动 */
+.left-column>section:nth-child(2) .ws-panel-content{
+  overflow-y:auto;overflow-x:hidden;min-height:0;flex:1 1 auto;
+  /* 内容区自带左右内边距，滚动条要贴在内侧，避免压住目标行 */
+  scrollbar-width:thin;scrollbar-color:#2f7ea8 rgba(0,0,0,.35);
+}
+/* 滚动条样式（WebKit）：细窄的科技蓝 */
+.left-column>section:nth-child(2) .ws-panel-content::-webkit-scrollbar{width:8px}
+.left-column>section:nth-child(2) .ws-panel-content::-webkit-scrollbar-track{
+  background:rgba(0,0,0,.32);border-radius:4px}
+.left-column>section:nth-child(2) .ws-panel-content::-webkit-scrollbar-thumb{
+  background:linear-gradient(#2f8fbd,#14607f);border-radius:4px;
+  border:1px solid #0a3a52}
+.left-column>section:nth-child(2) .ws-panel-content::-webkit-scrollbar-thumb:hover{
+  background:linear-gradient(#48b6e4,#1c7ea3)}/* 【行高压缩】
+ *
+ * 左侧一列可用高度只有 795px（1080 - 页头 121 - 页脚 132），
+ * 三个面板的内容加起来超过 1100px，必然互相挤掉。
+ *
+ * 这里把「感知设备」「监视图层」的行高适度压缩，
+ * 为中间的「目标列表」腾出固定高度，
+ * 同时罗盘缩小，给整列减负。
+ *
+ * 压缩幅度控制在仍可读的范围内（设备名 20→17px、图层名 19→17px）。 */
+.device-row{min-height:32px;padding:4px 11px;font-size:17px;line-height:22px}
+.device-row img,.target-row img{width:24px;height:24px}
+.target-row{min-height:40px;padding:5px 11px;font-size:18px;line-height:24px}
+.target-row small{font-size:15px}
+.layer-row{padding:5px 10px;font-size:17px;line-height:22px;margin-bottom:6px}
+.layer-row span{gap:11px}
+.layer-row img{width:22px;height:22px}
+.compass-row{gap:12px;margin-top:6px}
+.compass-row img{width:70px;height:70px}.right-column>section:nth-child(1){flex:1.22}.right-column>section:nth-child(2){flex:1.5}.right-column>section:nth-child(3){flex:.88}.details-table{font-size:18px;line-height:24px}.details-table td{padding:3px 0}.detail-actions{margin-top:10px}.detail-actions button{padding:6px;font-size:16px}.sonar-view{aspect-ratio:480/285}.event-row{padding:7px 10px;margin-bottom:7px;min-height:54px}.event-row strong{font-size:18px;line-height:23px}.event-row small{font-size:12px;line-height:16px;margin-top:2px}
 
 /* 数据可信度标记。
  *

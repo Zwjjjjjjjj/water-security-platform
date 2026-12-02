@@ -3,6 +3,7 @@ import { onMounted, onBeforeUnmount, shallowRef, watch, computed, ref, nextTick 
 import { loadSceneAssets, getSceneAssets, type SceneAsset } from './scene-assets'
 import { shipImageMatrix, svgMatrix, groundSpriteMatrix, type ShipSpriteInfo } from './scene-placement'
 import { NPP_PLACEMENTS, HARBOR_VECTOR_PLACEMENTS, BACKGROUND_SHIPS } from './scenes.config'
+import { panelOcclusion } from './oblique-fit'
 import { makeNavigable, blockedKind, isMoored, navigableDisplayPosition } from './navigation'
 import {
   STRUCTURES,
@@ -24,7 +25,7 @@ const props = defineProps({
   paused: { type: Boolean, default: false },
   mode: { type: String, default: 'overview' },
 })
-const emit = defineEmits(['select-target'])
+const emit = defineEmits(['select-target', 'update:follow'])
 
 const el = shallowRef<HTMLElement | null>(null)
 /** .ws-scene-3d：承载 perspective 的 3D 上下文 */
@@ -1255,13 +1256,33 @@ export type ViewMode = 'subject' | 'follow' | 'overview'
 const viewMode = ref<ViewMode>('subject')
 
 /**
+ * 目标跟随模式的参数（与 V2 场景一致）。
+ *
+ * 跟随目标带一小段历史，跨度由这段历史反推；
+ * 但不设限的话，目标静止时跨度退化趋零（画面贴脸），
+ * 目标跑得快时跨度暴涨（目标变成小点）。
+ * 因此夹在 [600m, 2200m]，比例稳定且始终看得清目标。
+ */
+const FOLLOW_HISTORY_POINTS = 12
+const FOLLOW_MIN_SPAN_M = 600
+const FOLLOW_MAX_SPAN_M = 2200
+
+/**
  * 实际生效的取景模式。
  *
- * 外部的「目标跟随」开关（props.follow）会把模式切到 follow，
- * 但如果用户已经在界面上显式选过某个模式，则以用户选择为准。
+ * 【与 V2 场景保持同一套规则】
+ * 「目标跟随」有**两个入口**（顶部操作条开关 `props.follow`、
+ * 场景内缩放面板的「跟随」按钮 `viewMode`），
+ * 早期实现 `props.follow && viewMode === 'subject' ? 'follow' : viewMode`
+ * 会让两个入口**互相覆盖不了**：
+ * 用户在场景里点了「跟随」再去关顶部开关，画面还在跟；
+ * 用户打开顶部开关后再点「主体」，画面又被拽回跟随。
+ *
+ * 现在以 `props.follow` 为主开关（为真必是跟随），
+ * 关掉后才轮到场景内的显式选择说话 —— 控件状态与画面永远一致。
  */
 const effectiveViewMode = computed<ViewMode>(() =>
-  props.follow && viewMode.value === 'subject' ? 'follow' : viewMode.value,
+  props.follow ? 'follow' : viewMode.value,
 )
 
 /**
@@ -1469,6 +1490,82 @@ function fitPointsRange(pts: [number, number][], fill: number) {
   }
 }
 
+/**
+ * 目标跟随模式的取景（与 V2 场景 `fitFollowRange` 同一套规则）。
+ *
+ * 【为什么不能沿用「固定 1800×1300 米 + 画面中心」】
+ *   1. 左右侧栏各浮约 460px，1920px 的中央显示区里只有中间 ~972px 可见。
+ *      目标停在「画面正中」在斜视布局下会被侧栏盖住 —— 必须按**可见区中心**居中。
+ *   2. 固定跨度要么把目标缩成小点（目标群大），
+ *      要么糊脸（目标集中）。改为按「最近一段历史」自适应，并夹在上下限内。
+ */
+function fitFollowRange(
+  sel: any,
+  W: number,
+  plotW: number,
+  plotH: number,
+): { xMin: number; xMax: number; yMin: number; yMax: number } | null {
+  if (!sel || sel.east_m == null || sel.north_m == null) return null
+
+  const pts: [number, number][] = [[sel.east_m, sel.north_m]]
+  const hist: any[] = sel.full_track?.length ? sel.full_track : sel.history || []
+  for (const p of hist.slice(-FOLLOW_HISTORY_POINTS)) {
+    if (p.east_m != null && p.north_m != null) pts.push([p.east_m, p.north_m])
+  }
+
+  let eMin = Infinity, eMax = -Infinity, nMin = Infinity, nMax = -Infinity
+  for (const [e, n] of pts) {
+    if (e < eMin) eMin = e
+    if (e > eMax) eMax = e
+    if (n < nMin) nMin = n
+    if (n > nMax) nMax = n
+  }
+
+  const occ = panelOcclusion(W)
+  const visibleW = Math.max(200, occ.right - occ.left)
+  const visibleCenter = (occ.left + occ.right) / 2
+  const LABEL_PAD_PX = 70
+  const usableW = Math.max(120, visibleW - LABEL_PAD_PX * 2)
+  const usableH = Math.max(120, plotH - LABEL_PAD_PX * 2)
+
+  const pxPerM = Math.max(
+    Math.max(1e-6, (eMax - eMin) / usableW),
+    Math.max(1e-6, (nMax - nMin) / usableH),
+  )
+
+  /* 等比例 + 上下限，保证比例稳定 */
+  let spanX = pxPerM * plotW
+  let spanY = pxPerM * plotH
+  const s = Math.max(spanX / plotW, spanY / plotH)
+  spanX = s * plotW
+  spanY = s * plotH
+  if (spanX < FOLLOW_MIN_SPAN_M) {
+    spanX = FOLLOW_MIN_SPAN_M
+    spanY = (FOLLOW_MIN_SPAN_M * plotH) / Math.max(1, plotW)
+  } else if (spanX > FOLLOW_MAX_SPAN_M) {
+    spanX = FOLLOW_MAX_SPAN_M
+    spanY = (FOLLOW_MAX_SPAN_M * plotH) / Math.max(1, plotW)
+  }
+  const finalPxPerM = plotW / spanX
+
+  /* ================================================================
+   * 【中心锚定 —— 目标「当前位置」，不是历史包围盒的中心】
+   *
+   * 跟随的语义是「镜头跟着目标走」，画面中央必须是目标此刻的位置。
+   * 用包围盒中心的话，目标已经走出包围盒时，
+   * 画面中央停在目标的旧位置，目标偏到一边 —— 越快的目标偏得越离谱。
+   * 历史**只**用来决定跨度（要能看到目标身后的运动趋势）。
+   * ================================================================ */
+  const cE = sel.east_m
+  const cN = sel.north_m
+  const shiftE = (plotW / 2 - visibleCenter) / finalPxPerM
+
+  return {
+    xMin: cE - spanX / 2 + shiftE, xMax: cE + spanX / 2 + shiftE,
+    yMin: cN - spanY / 2, yMax: cN + spanY / 2,
+  }
+}
+
 /** 等比例视口:保证 1m(E) 与 1m(N) 在屏幕上等长,跟随/缩放均成立 */
 function fitRanges(targets: any[]) {
   const W = el.value?.clientWidth || 960
@@ -1501,6 +1598,29 @@ function fitRanges(targets: any[]) {
    * props.follow 是外部「目标跟随」开关，它等价于 follow 模式；
    * 若两者冲突，以用户显式选择的取景模式为准。 */
   const mode: ViewMode = effectiveViewMode.value
+
+  /* ================================================================
+   * 【目标跟随 · 专用取景】
+   *
+   * 必须放在 `subject` 分支之前 —— 否则跟随会先走主体适配取景，
+   * 永远走不到下面的跟随分支。
+   *
+   * 跟随的取景规则见 `fitFollowRange`：以选中目标为中心，
+   * 按**可见区**（两侧栏之间）居中，跨度自适应并有上下限。
+   * ================================================================ */
+  if (mode === 'follow') {
+    const r = fitFollowRange(sel, W, plotW, plotH)
+    if (r) {
+      viewRange.value = r
+      const s = Math.max((r.xMax - r.xMin) / plotW, (r.yMax - r.yMin) / plotH)
+      scalePx.value = Math.round(pickScale(s) / s)
+      scaleLabel.value = scaleText(pickScale(s))
+      recordAutoFitSpan(r)
+      return r
+    }
+    /* 选中目标当前不可用 → 退回下面的总览取景，
+       否则画面会跳到一个空视口。 */
+  }
 
   if (mode === 'subject') {
     const r = fitSubjectRange(targets)
@@ -2374,6 +2494,10 @@ function zoomBy(factor: number) {
 function setViewMode(mode: ViewMode) {
   viewMode.value = mode
   userViewAdjusted.value = false
+  /* 【与顶部「目标跟随」开关保持同步】
+   * 场景内的「跟随」按钮与顶部开关是同一件事的两个入口，
+   * 状态必须一致，否则用户无从判断当前到底跟没跟。 */
+  emit('update:follow', mode === 'follow')
   const targets = (props.snapshot as any)?.targets || []
   const range = fitRanges(targets)
   if (range) {
@@ -2488,6 +2612,64 @@ onBeforeUnmount(() => {
 
 watch(() => [props.snapshot, props.selectedTargetId, props.layers, props.follow, props.paused, props.mode], render, { deep: true })
 
+/**
+ * 切换选中目标 → 视图跟过去。
+ *
+ * 【为什么必须单独监听 selectedTargetId】
+ * 上面的 `watch` 只负责 `render()`（重画航迹/目标），**不改变视口**。
+ * 切换目标时画面里高亮的是新目标，但镜头还停在旧目标的位置，
+ * 新目标可能压根不在画面里 —— 这就是「切换不同目标，视图要跟上去」缺失的原因。
+ *
+ * 【跟随模式下的处理】
+ * 重新按新目标取景（跨度一起重算）：不同目标的运动速度与历史长度不同，
+ * 跨度应当跟着目标调整。
+ *
+ * 【非跟随模式】
+ * 不动视口 —— 用户没要求跟随，切换目标不该抢走镜头。
+ */
+watch(
+  () => props.selectedTargetId,
+  (id, oldId) => {
+    if (!id || id === oldId) return
+    if (effectiveViewMode.value !== 'follow') return
+    if (userViewAdjusted.value) return
+    const targets = (props.snapshot as any)?.targets || []
+    const sel = targets.find((t) => t.global_track_id === id)
+    if (!sel || sel.east_m == null || sel.north_m == null) return
+    nextTick(() => {
+      const ts = (props.snapshot as any)?.targets || []
+      const s2 = ts.find((t) => t.global_track_id === id)
+      if (!s2 || s2.east_m == null || s2.north_m == null) return
+      const range = fitRanges(ts)
+      if (range) {
+        viewRange.value = range
+        applyView()
+      }
+    })
+  },
+)
+
+/**
+ * 「目标跟随」开关变化 → 立即切换取景模式。
+ *
+ * 开关打开时用户期待画面**立刻**切到跟随；
+ * 关闭时期待立刻回到原来的取景。
+ * 只依赖 `render()` 的话，视口不会变化 —— 开关变了但画面没反应。
+ */
+watch(
+  () => props.follow,
+  () => {
+    if (userViewAdjusted.value) return
+    const targets = (props.snapshot as any)?.targets || []
+    if (!targets.length) return
+    const range = fitRanges(targets)
+    if (range) {
+      viewRange.value = range
+      applyView()
+    }
+  },
+)
+
 /* 播放过程中：视野保持稳定，仅在目标逼近边缘时微调平移（不缩放）。 */
 watch(
   () => (props.snapshot as any)?.time_ms,
@@ -2556,6 +2738,52 @@ function nudgeFrameIfNeeded() {
   if (effectiveViewMode.value === 'overview') return
   const targets = (props.snapshot as any)?.targets || []
   if (!targets.length) return
+
+  /* ================================================================
+   * 【目标跟随 · 持续居中】（与 V2 场景同一套规则）
+   *
+   * 跟随的语义是「目标始终在画面中央」，不是「目标别跑出画面就行」。
+   * 原实现只在目标贴近边缘时才平移 → 目标在画面里漂，
+   * 用户看到的是「船在往外滑」而不是「镜头跟着船走」。
+   *
+   * 这里按「目标当前位置 + 当前跨度」重算视口中心，
+   * 并按可见区中心做横向修正（V1 同样是斜视+侧栏遮挡布局）。
+   * ================================================================ */
+  if (effectiveViewMode.value === 'follow') {
+    const sel = targets.find((t) => t.global_track_id === props.selectedTargetId)
+    if (!sel || sel.east_m == null || sel.north_m == null) return
+    const v = viewRange.value
+    const spanX = v.xMax - v.xMin
+    const spanY = v.yMax - v.yMin
+    if (spanX <= 0 || spanY <= 0) return
+
+    const W = el.value?.clientWidth || 960
+    const g = gridFor()
+    const plotW = Math.max(50, W - g.left - g.right)
+    const pxPerM = plotW / spanX
+
+    const occ = panelOcclusion(W)
+    const visibleCenter = (occ.left + occ.right) / 2
+    const shiftE = (plotW / 2 - visibleCenter) / pxPerM
+
+    const targetCx = sel.east_m + shiftE
+    const targetCy = sel.north_m
+    const dx = targetCx - (v.xMin + v.xMax) / 2
+    const dy = targetCy - (v.yMin + v.yMax) / 2
+
+    /* 死区：目标移动极小时不平移，避免每帧 setOption 造成抖动 */
+    const DEAD_ZONE_M = 2
+    if (Math.abs(dx) < DEAD_ZONE_M && Math.abs(dy) < DEAD_ZONE_M) return
+
+    viewRange.value = {
+      xMin: v.xMin + dx, xMax: v.xMax + dx,
+      yMin: v.yMin + dy, yMax: v.yMax + dy,
+    }
+    applyView()
+    return
+  }
+
+  /* 非跟随模式：目标逼近边缘时微调平移（不缩放）。 */
   const sel = targets.find((t) => t.global_track_id === props.selectedTargetId) || targets[0]
   if (!sel || sel.east_m == null || sel.north_m == null) return
   const v = viewRange.value

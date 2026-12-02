@@ -38,6 +38,20 @@ export const useWaterStore = defineStore({
        */
       liveNowMs: Date.now(),
       selectedTargetId: 'T001',
+      /**
+       * 「查看轨迹」高亮的目标编号。
+       *
+       * null = 不高亮（所有航迹正常显示）。
+       * 非 null = 只把该目标的航迹加粗高亮，其余淡出。
+       *
+       * 【为什么放在 store 里】
+       * 触发按钮在右侧面板（`components/right/index.vue`），
+       * 而场景组件在 `views/screen/index.vue` —— 两者是**兄弟关系**，
+       * 拿不到彼此的组件引用。
+       * 用 store 传递是这里唯一干净的做法
+       * （场景组件本来就通过 `store.layers` 接收图层开关）。
+       */
+      trackHighlightId: null as string | null,
       mode: 'overview' as 'overview' | 'surface' | 'underwater' | 'replay',
       follow: false,
       scripted: false,

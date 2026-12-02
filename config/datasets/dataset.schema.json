@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "数据集注册表（展示层元数据）",
+  "description": "设备编号、目标编号、事件与时间轴关键帧等展示层概念，阶段二起由后端持有，前端不再读取 public/water-security/data。",
+  "type": "object",
+  "required": ["meta", "devices", "targets", "events", "timeline"],
+  "properties": {
+    "meta": { "type": "object" },
+    "devices": {
+      "type": "object",
+      "required": ["items"],
+      "properties": { "items": { "type": "array", "items": { "type": "object" } } }
+    },
+    "targets": {
+      "type": "object",
+      "required": ["items"],
+      "properties": { "items": { "type": "array", "items": { "type": "object" } } }
+    },
+    "events": {
+      "type": "object",
+      "required": ["items"],
+      "properties": { "items": { "type": "array", "items": { "type": "object" } } }
+    },
+    "timeline": {
+      "type": "object",
+      "required": ["initial_state", "keyframes"],
+      "properties": {
+        "initial_state": { "type": "object" },
+        "keyframes": { "type": "array", "items": { "type": "object" } },
+        "note": { "type": "string" }
+      }
+    }
+  }
+}

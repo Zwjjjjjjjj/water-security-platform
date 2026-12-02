@@ -211,7 +211,12 @@ function fmtTime(ms: number) {
         <!-- ===== 右：识别结果 ===== -->
         <div class="ws-recog-res">
           <h4 class="ws-recog-h">识别结果</h4>
-          <table class="ws-res">
+          <!--
+            表格滚动容器：<table> 按内容高度撑开，识别结果多时
+            会顶穿容器压到下方 KPI 条上，这里改为内部滚动。
+          -->
+          <div class="ws-res-wrap">
+            <table class="ws-res">
             <thead>
               <tr>
                 <th>目标编号</th>
@@ -237,6 +242,7 @@ function fmtTime(ms: number) {
               </tr>
             </tbody>
           </table>
+          </div>
 
           <!-- 光电通道（真实设备信息，非示意图） -->
           <div v-if="mod.eo" class="ws-eo">
@@ -408,23 +414,34 @@ function fmtTime(ms: number) {
 .ws-frame-lbl { fill: #0b1b28; font-size: 14px; font-weight: 700; }
 .ws-frame-axis { width: 100%; height: 30px; margin-top: 5px; }
 
+/**
+ * 识别结果表格的滚动容器。
+ *
+ * <table> 是表格布局元素，撑破容器会压到下方 KPI 条上；
+ * 这里让它在容器内滚动。
+ */
+.ws-res-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
 .ws-res {
   width: 100%;
-  /* 撑满面板高度，底部不留空白 */
-  flex: 1;
   border-collapse: collapse;
   font-size: 14px;
+  /* 行距收紧：一屏看全识别结果，不靠滚动 */
+  line-height: 1.3;
 }
 .ws-res th {
   text-align: left;
   color: #9fd9c9;
   font-weight: 500;
   font-size: 14.5px;
-  padding: 6px 7px;
+  padding: 4px 7px;
   background: rgba(4, 32, 56, 0.9);
   border-bottom: 1px solid rgba(34, 228, 238, 0.3);
 }
-.ws-res td { padding: 7px; border-bottom: 1px solid rgba(143, 185, 204, 0.12); }
+.ws-res td { padding: 3px 7px; border-bottom: 1px solid rgba(143, 185, 204, 0.12); }
 .ws-res tbody tr { cursor: pointer; }
 .ws-res tbody tr:hover { background: rgba(34, 228, 238, 0.07); }
 .ws-res tbody tr.is-on { background: rgba(34, 228, 238, 0.14); }

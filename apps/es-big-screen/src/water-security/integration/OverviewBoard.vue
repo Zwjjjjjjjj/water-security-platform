@@ -75,7 +75,15 @@ const sceneKey = ref<'a' | 'b'>('a')
 const srcFilter = ref<Record<string, string | null>>({
   std: null,
   align: null,
-  assoc: null,
+  /**
+   * 关联域。
+   *
+   * 【为什么默认「水下」】
+   * 水面关联（AIS / 雷达 / 光电）此前已经验证过；
+   * 水下的多声纳 N 元关联是本次新增的能力，默认展示它更贴近当前关注点。
+   * 两个域在模块内**始终并排可见**，这个值只决定哪个域在前。
+   */
+  assoc: 'underwater',
   recog: null,
 })
 
@@ -221,13 +229,20 @@ watch(
           </select>
         </label>
 
-        <!-- 关联域 -->
+        <!--
+          关联域
+
+          【为什么是「水面 / 水下」两个域而不是「全部」】
+          水面是异构三源（AIS / 雷达 / 光电）两两关联，
+          水下是同构多声纳 N 元关联 —— 两套不同的问题。
+          「全部」会把它们混回一张表里，正是本次要消除的歧义，
+          所以这里不再提供「全部」选项。
+        -->
         <label class="ws-ov-sel">
           <span>关联域</span>
           <select v-model="srcFilter.assoc">
-            <option :value="null">全部</option>
-            <option value="surface">水面</option>
-            <option value="underwater">水下</option>
+            <option value="surface">水面 · AIS/雷达/光电</option>
+            <option value="underwater">水下 · 多声纳</option>
           </select>
         </label>
 
@@ -276,6 +291,7 @@ watch(
           :domain-filter="srcFilter.assoc"
           @select-target="selectTarget"
           @select-candidate="(c) => c.globalId && selectTarget(c.globalId)"
+          @domain-change="(d) => (srcFilter.assoc = d)"
           @open-detail="zoom"
         />
       </div>

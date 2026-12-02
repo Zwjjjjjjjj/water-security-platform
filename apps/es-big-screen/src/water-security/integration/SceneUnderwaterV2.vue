@@ -34,7 +34,7 @@
  * 这条链路与底图渲染（`SceneObliqueV2`）**完全一致**，
  * 因此底图怎么缩放平移，声纳站就怎么跟着动。
  */
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { computeObliqueFit, obliqueImageToContainer, OBLIQUE_NAT_W, OBLIQUE_NAT_H } from './oblique-fit'
 
 const props = defineProps({
@@ -116,15 +116,20 @@ const devices = computed<any[]>(() => (props.snapshot as any)?.devices || [])
  * 声纳站列表。
  *
  * 数据来源：`devices` 中 `kind === 'sonar'` 的项。
- * 每个站可能带 `display_nodes`（演示用的多个显示节点），
- * 站位用 `view_u / view_v`（0~1 的归一化坐标，与效果图一致）。
+ *
+ * 【现在的结构：三个独立声纳站】
+ * S01 / S02 / S03 是**三个各自独立的设备**（各有 source_id 与站位），
+ * 都布在堤坝内侧的港池里 —— 这样才能真正做「多声纳之间的关联」。
+ * 旧结构是「一个 S01 设备带 3 个 display_nodes」，
+ * 那只是同一台声纳的三个显示节点，不构成多声纳。
+ *
+ * 仍保留 `display_nodes` 兼容分支（若将来某个设备确实带多节点）。
  */
 const sonarStations = computed(() => {
   return devices.value
     .filter((d) => d.kind === 'sonar')
     .map((d) => {
-      /* 优先用 display_nodes（演示有三个节点 S01-1/2/3）；
-       * 没有则退化为站位本身。 */
+      /* 有 display_nodes 就用节点，否则用站位本身 */
       const nodes = (d.display_nodes || []).length
         ? d.display_nodes
         : [{ id: d.source_id, view_u: d.view_u, view_v: d.view_v }]
@@ -507,6 +512,73 @@ const underTracks = computed<UnderTrack[]>(() => {
 })
 
 /**
+ * 水下目标的**源点迹**（各声纳站的原始量测）。
+ *
+ * 【为什么需要单独一层】
+ * 原来的航迹层是「源点迹 + 融合航迹」**合并**画的一层
+ * （模板里 `v-if="layers.source_tracks || layers.fused_tracks"`），
+ * 后果是：
+ *   · 关掉「源点迹」，融合航迹也跟着消失；
+ *   · 关掉「融合航迹」，源点迹也跟着消失；
+ *   · 两个开关**无法分别控制**，等于只有一个开关。
+ *
+ * 现在拆成两个语义清晰的图层，与水面侧保持一致：
+ *   · 源点迹 —— S01/S02/S03 各自测到的**原始点迹**（虚线、细、低透明）；
+ *   · 融合航迹 —— 多站关联后的**统一航迹**（实线、粗、高亮）。
+ *
+ * 【数据来源】
+ * `source_histories`（各声纳站到当前时刻的历史点迹），
+ * 与水面侧的 `source_histories` 语义完全一致 ——
+ * 「源点迹」在两个域里都是「各传感器的原始观测」，
+ * 「融合航迹」都是「关联后的统一结果」。
+ */
+interface UnderSourceTrack {
+  id: string
+  targetId: string
+  sourceId: string
+  color: string
+  /** 折线（容器像素） */
+  path: string
+  /** 当前时刻的点（容器像素） */
+  head: { x: number; y: number } | null
+}
+
+const underSourceTracks = computed<UnderSourceTrack[]>(() => {
+  const list = (props.snapshot as any)?.targets || []
+  const out: UnderSourceTrack[] = []
+  for (const t of list) {
+    if (t.domain !== 'underwater') continue
+    const color = UNDER_COLORS[t.global_track_id] || '#ffd54a'
+    const sources: any[] = t.source_histories || []
+    for (const s of sources) {
+      const hist: any[] = s.history || []
+      if (hist.length < 2) continue
+      /* 归一化 → 容器像素，并叠加深度偏移（与融合航迹同一套换算） */
+      const pts = hist
+        .filter((p: any) => p?.view_u != null && p?.view_v != null)
+        .map((p: any) => {
+          const [x, y] = normalizedToContainer(p.view_u, p.view_v)
+          return { x, y: y + depthOffset(p.depth_m ?? 0) }
+        })
+      if (pts.length < 2) continue
+      let path = ''
+      for (let i = 0; i < pts.length; i++) {
+        path += `${i === 0 ? 'M' : 'L'} ${pts[i].x.toFixed(1)} ${pts[i].y.toFixed(1)} `
+      }
+      out.push({
+        id: `${t.global_track_id}-${s.source_id}`,
+        targetId: t.global_track_id,
+        sourceId: s.source_id,
+        color,
+        path,
+        head: pts[pts.length - 1],
+      })
+    }
+  }
+  return out
+})
+
+/**
  * 水下目标符号的**当前显示位置**。
  *
  * 【为什么不用「当前回放时刻」的插值点】
@@ -701,6 +773,33 @@ const underTargets = computed(() => {
 })
 
 /**
+ * 上报「当前选中水下目标」的屏幕位置。
+ *
+ * 【为什么需要上报，而不是让父组件自己算】
+ * 水下目标的屏幕位置由**这套渲染逻辑**唯一决定：
+ *   · 航迹采样来自 `full_track`；
+ *   · 符号位置 = 沿**已绘制那段**按回放时刻的弧长比例推进；
+ *   · 还要叠加「深度 → 纵向偏移」。
+ *
+ * 父组件若自己用 `snapshot` 里的 `view_u/view_v` 重算，
+ * 得到的是 demo-engine 的**时间线性插值**位置 ——
+ * 与上面那套「弧长比例推进」不是同一个点，差可达数百米。
+ * 结果就是「镜头跟的是一个看不见的点」。
+ *
+ * 所以：**谁画谁报**。渲染层把自己算出的位置上报，
+ * 父组件直接拿它做跟随中心，天然严丝合缝。
+ */
+watch(
+  () => [props.selectedTargetId, props.timeMs, underTargets.value.map((t) => `${t.id}:${t.x.toFixed(1)},${t.y.toFixed(1)}`).join('|')],
+  () => {
+    const sel = underTargets.value.find((t) => t.id === props.selectedTargetId)
+    if (!sel) return
+    emit('report-target-pos', { id: sel.id, x: sel.x, y: sel.y })
+  },
+  { immediate: true, deep: false },
+)
+
+/**
  * 声纳探测联动：目标是否落在某个声纳站的覆盖圈内。
  *
  * 【为什么需要】
@@ -738,7 +837,7 @@ const sonarDetections = computed(() => {
  */
 const sonarFrame = computed(() => (props.snapshot as any)?.sonar_frame || null)
 
-const emit = defineEmits(['select-target'])
+const emit = defineEmits(['select-target', 'report-target-pos'])
 </script>
 
 <template>
@@ -818,7 +917,55 @@ const emit = defineEmits(['select-target'])
       声纳波是「探测手段」，属于**观测工具**。
       工具画在对象之上，才符合「波扫过航迹」的视觉逻辑。
     -->
-    <g v-if="layers.source_tracks || layers.fused_tracks" class="ws-under-track-layer">
+    <!--
+      ===== 1a. 水下源点迹层 =====
+
+      【为什么单独一层】
+      「源点迹」= 各声纳站（S01/S02/S03）**各自测到的原始点迹**，
+      「融合航迹」= 多站关联后的**统一航迹**。
+      之前两者被合并成一层（`source_tracks || fused_tracks`），
+      导致两个开关无法分别控制 —— 等于只有一个开关。
+
+      现在拆开，语义与水面侧一致：
+        · 源点迹：细虚线、低透明，标出「每个站各自看到什么」；
+        · 融合航迹：粗实线、高亮，标出「关联后的统一结果」。
+
+      视觉上源点迹更淡更细，避免与融合航迹争夺注意力。
+    -->
+    <g v-if="layers.source_tracks" class="ws-under-source-layer">
+      <g v-for="st in underSourceTracks" :key="'src-' + st.id" class="ws-under-source">
+        <!-- 各站原始点迹：细虚线，低透明度 -->
+        <path
+          :d="st.path"
+          fill="none"
+          :stroke="st.color"
+          stroke-width="1"
+          stroke-opacity="0.42"
+          stroke-dasharray="3 5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+        <!-- 该站当前时刻的最新量测点 -->
+        <circle
+          v-if="st.head"
+          :cx="st.head.x"
+          :cy="st.head.y"
+          r="2"
+          :fill="st.color"
+          fill-opacity="0.7"
+        />
+      </g>
+    </g>
+
+    <!--
+      ===== 1b. 水下融合航迹层 =====
+
+      【绘制顺序 —— 为什么在声纳波之下】
+      航迹是「水下目标走过的路径」，属于**被观测对象**；
+      声纳波是「探测手段」，属于**观测工具**。
+      工具画在对象之上，才符合「波扫过航迹」的视觉逻辑。
+    -->
+    <g v-if="layers.fused_tracks" class="ws-under-track-layer">
       <g v-for="tr in underTracks" :key="'tr-' + tr.id" class="ws-under-track">
         <!--
           航迹主线：沿历史轨迹的折线，尾端最亮。
@@ -957,13 +1104,21 @@ const emit = defineEmits(['select-target'])
           <circle :cx="n.x" :cy="n.y" r="8" fill="none" stroke="#8ff6ff" stroke-opacity="0.5" stroke-width="1" />
         </g>
 
-        <!-- 站名标签（S01 / S02 / S03） -->
+        <!--
+          站名标签（S01 / S02 / S03）
+
+          【为什么显示传感器编号而不是显示节点编号】
+          现在三个声纳是**三个独立设备**（S01 / S02 / S03），
+          标签必须与设备编号一致 —— 场景上标的「S02」
+          就是数据里 `source_id === 'S02'` 的那台声纳，
+          否则画面上的编号与关联模块里的列头就对不上。
+        -->
         <g v-for="n in st.nodes" :key="n.id + '-label'">
           <rect
-            :x="n.x - 15"
-            :y="n.y - 33"
-            width="30"
-            height="19"
+            :x="n.x - 16"
+            :y="n.y - 34"
+            width="32"
+            height="20"
             rx="3"
             fill="#04192b"
             fill-opacity="0.86"
@@ -974,10 +1129,11 @@ const emit = defineEmits(['select-target'])
             :x="n.x"
             :y="n.y - 19"
             fill="#bff4ff"
-            font-size="13"
+            font-size="14"
+            font-weight="700"
             text-anchor="middle"
             font-family="'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif"
-          >{{ n.id.split('-')[0] }}</text>
+          >{{ st.id }}</text>
         </g>
       </g>
     </g>
