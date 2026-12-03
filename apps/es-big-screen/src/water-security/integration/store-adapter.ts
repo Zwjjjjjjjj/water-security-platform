@@ -91,7 +91,25 @@ export interface AdaptedData {
 // 工具
 // ---------------------------------------------------------------------------
 
-/** 契约 Sample 里可能为空的字段 —— 归一化成 `null` 而不是 `undefined` */
+/**
+ * 契约 Sample 里可能为空的字段 —— 归一化成 `null` 而不是 `undefined`。
+ *
+ * 【为什么必须归一化】
+ * 后端用 `response_model_exclude_none=True` 序列化，
+ * **值为 null 的字段整个键都不出现在 JSON 里**
+ * （`JSON.parse` 出来是 `undefined` 而不是 `null`）。
+ *
+ * 而前端各处都写的是 `s.depth_m == null` ——
+ * 在 JS 里 `undefined == null` 为 `true`，
+ * 所以「缺失」和「null」在这些判断里**行为一致**，不会出错。
+ *
+ * 但仍要显式归一化，理由是：
+ *   1. `JSON.stringify` 时 `undefined` 会被**整个丢掉**，
+ *      下游若要把它写进 DOM/JSON 会得到 `undefined` 字面量；
+ *   2. 有一处代码用 `?? null` 之外的写法（如 `Object.hasOwn` 判断）；
+ *   3. 归一化后前后端两条路径（API / 离线静态）字段集合完全一致，
+ *      切换数据源时不会出现「某个字段时有时无」。
+ */
 const NULLABLE_NUM_FIELDS = [
   'east_m',
   'north_m',
@@ -104,6 +122,9 @@ const NULLABLE_NUM_FIELDS = [
   'lon',
   'bearing_deg',
   'range_m',
+  'cov_xx',
+  'cov_yy',
+  'cov_xy',
 ] as const
 
 function normalizeSample(s: any): any {

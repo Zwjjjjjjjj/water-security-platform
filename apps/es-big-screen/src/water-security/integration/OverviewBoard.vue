@@ -127,12 +127,35 @@ const allEmpty = computed(() => {
   return !p.std.hasData && !p.align.hasData && !p.assoc.hasData && !p.recog.hasData
 })
 
-/** 目标列表（供顶部选择器） */
+/**
+ * 目标列表（供顶部选择器）
+ *
+ * 【为什么要按回放时刻过滤】
+ * 目标并非全程存在 —— 每个目标有 `active_from_ms` / `active_until_ms`：
+ *   T002 从 13 s 出现，T003 从 77 s 出现，
+ *   T005 只在 60~77 s 这 17 秒里存在（之后场景里就没有这条船了）。
+ *
+ * 若这里不过滤，下拉框里会**一直**列着 T005，
+ * 但左侧「目标列表」在 77 s 之后已经不再显示它 ——
+ * 同一个界面两处口径不一致，用户选中一个看不见的目标，
+ * 各模块却找不到它，表现就是「点了没反应」。
+ *
+ * 过滤条件与 `demo-engine.js` 的 `getDemoSnapshot` 保持一致：
+ *   `time_ms >= active_from_ms && time_ms <= active_until_ms`
+ */
 const targetOptions = computed(() => {
   const p = pipe.value
   if (!p) return []
+  const t = props.timeMs
   const seen = new Map<string, string>()
-  for (const t of p.assoc.tracks) seen.set(t.globalId, t.domain === 'underwater' ? '水下' : '水面')
+  for (const tgt of props.data?.targets?.items ?? []) {
+    const from = tgt.active_from_ms ?? 0
+    const until = tgt.active_until_ms ?? Number.MAX_SAFE_INTEGER
+    if (t < from || t > until) continue
+    const gid = tgt.global_track_id
+    if (!gid) continue
+    seen.set(gid, tgt.domain === 'underwater' ? '水下' : '水面')
+  }
   return [...seen.entries()].map(([id, domain]) => ({ id, domain }))
 })
 

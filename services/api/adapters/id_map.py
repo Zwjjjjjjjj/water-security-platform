@@ -93,6 +93,21 @@ class IdMap:
             },
         )
 
+    def covers(self, track_ids: List[str]) -> bool:
+        """缓存是否覆盖了给定的后端航迹集合。
+
+        【为什么需要这个检查】
+        映射表是**缓存**。若后端产物变了（多了一条轨 / 少了一条轨），
+        旧缓存就会把新航迹漏掉 —— 那条轨既没有 source_id 也没有 global_id，
+        于是它在 bundle 里**静默消失**。
+
+        这种错误最难查：接口不报错、页面不报错，只是「某个目标不见了」。
+        所以每次组装前都校验一次缓存覆盖度，不够就重建。
+        """
+        cached = set(self.track_to_source.keys())
+        wanted = set(track_ids)
+        return wanted.issubset(cached)
+
 
 def build_primary_ownership(
     primary: Dict[str, Any],

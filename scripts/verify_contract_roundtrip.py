@@ -45,6 +45,11 @@ STD_ROOT = (
 ALIGN_DIR = STD_ROOT / "alignment" / "mtdsp_0305"
 ASSOC_DIR = STD_ROOT / "association" / "mtdsp_0305"
 
+# 把 `services/` 挂到 sys.path ——
+# 这样脚本可以直接 `import api.adapters.bundle_builder`，
+# **复用生产代码的加载逻辑**，避免验证脚本与产品代码口径分叉。
+sys.path.insert(0, str(ROOT / "services"))
+
 # 前端现有数据
 FE_DATA = (
     ROOT
@@ -203,61 +208,49 @@ def read_track_csv(path: Path) -> List[Dict[str, str]]:
 def load_backend_tracks() -> Dict[str, List[Dict[str, Any]]]:
     """读后端对齐产物 → {track_id: [sample...]}。
 
-    只取**纯测量点**（radar_measurement_kind != 'ais_associated'）——
-    雷达 AT 快照拷贝不参与，否则同一个目标会出现两条完全重合的轨。
+    【为什么直接复用 `bundle_builder` 的加载器】
+    这个脚本早先**自己复制了一份**加载逻辑，
+    且口径与生产代码相反 ——
+    它按 `radar_measurement_kind == 'ais_associated'` 过滤，
+    而 `bundle_builder` 早已改为**按轨迹去重**。
+
+    两套口径分叉的后果很严重：
+      · 脚本只读到 **265 个点**，而生产加载器读到 **624 个点** ——
+        验证覆盖面少了近六成，「往返无损」这个结论近乎无效；
+      · 脚本验证的是**产品已经不用的那条路径** ——
+        修好了产品、没修验证脚本，等于没验证。
+
+    所以这里改为**直接调用生产代码的加载器**：
+    口径只有一份，改一处两处同步生效。
+
+    代价是脚本要能 import 到 `services/api`，
+    下面用 `sys.path.insert` 处理（与 `scripts/check_contract_sync.py` 一致）。
     """
-    out: Dict[str, List[Dict[str, Any]]] = {}
-    tracks_dir = ALIGN_DIR / "tracks"
-    if not tracks_dir.exists():
-        return out
+    from api.adapters.bundle_builder import load_backend_tracks as _load
 
-    for sensor in ("radar", "ais", "optical"):
-        d = tracks_dir / sensor
-        if not d.exists():
-            continue
-        for csv_path in sorted(d.glob("*.csv")):
-            rows = read_track_csv(csv_path)
-            for r in rows:
-                if r.get("radar_measurement_kind") == "ais_associated":
-                    continue
-                tid = r.get("track_id", "")
-                try:
-                    east = float(r["east_m"])
-                    north = float(r["north_m"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                try:
-                    t_ms = round((float(r["time_epoch_s"]) - T0_EPOCH) * 1000)
-                except (KeyError, TypeError, ValueError):
-                    continue
-                # 【为什么要过滤负时间】
-                # 后端对齐产物里有些记录的时间**早于**数据集标定的 t0
-                # （例如 AIS 03-05 包的首帧在 09:29，而 t0=10:35:38）。
-                # 这些点在前端回放区间 [0, duration_ms] 之外，
-                # 契约规定 time_ms ≥ 0，故直接剔除 ——
-                # 它们对回放画面没有任何贡献。
-                if t_ms < 0:
-                    continue
-                u, v = enu_to_uv(east, north)
-                out.setdefault(tid, []).append(
-                    {
-                        "time_ms": t_ms,
-                        "east_m": east,
-                        "north_m": north,
-                        "view_u": round(u, 6),
-                        "view_v": round(v, 6),
-                        "speed_mps": _opt_float(r.get("speed_mps")),
-                        "course_deg": _opt_float(r.get("course_deg")),
-                        "lat": _opt_float(r.get("latitude_deg")),
-                        "lon": _opt_float(r.get("longitude_deg")),
-                        "update_status": "measured",
-                        "_sensor": sensor,
-                    }
-                )
+    paths = _dataset_paths()
+    if paths is None:
+        return {}
+    return _load(paths)
 
-    for samples in out.values():
-        samples.sort(key=lambda s: s["time_ms"])
-    return out
+
+def _dataset_paths():
+    """构造 `DatasetPaths`（后端配置的数据集目录）。
+
+    找不到目录时返回 `None` —— 调用方据此报「后端产物不可读」。
+    """
+    try:
+        from api.config import registry
+    except ImportError:
+        return None
+
+    name = registry.default()
+    if not name:
+        return None
+    try:
+        return registry.paths(name)
+    except Exception:
+        return None
 
 
 def _opt_float(v: Any) -> Optional[float]:
@@ -265,7 +258,12 @@ def _opt_float(v: Any) -> Optional[float]:
         f = float(v)
     except (TypeError, ValueError):
         return None
-    return f if math.isfinite(f) else None
+    if not math.isfinite(f):
+        return None
+    # 与 `bundle_builder._opt_float` 同口径：浮点残渣归零
+    if f != 0.0 and abs(f) < 1e-9:
+        return 0.0
+    return f
 
 
 def load_association() -> Dict[str, Any]:

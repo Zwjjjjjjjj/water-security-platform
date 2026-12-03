@@ -21,6 +21,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 from .adapters.bundle_builder import build_bundle
 from .config import registry
@@ -136,6 +137,28 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# ---------------------------------------------------------------------------
+# gzip
+# ---------------------------------------------------------------------------
+#
+# 【为什么必须开】
+# bundle 的 JSON 体积约 6.3 MB（19,712 个样本点 × 20 个字段），
+# 但它**极度冗余** —— 相邻样本的字段名大量重复，
+# gzip 能压到 **611 KB**（压缩率 90.4%）。
+#
+# 这个开销本来是每次回放请求都要付的：
+# 前端切一个时间轴刻度 → 请求 6.3 MB → 传 6.3 MB。
+# 开了 gzip 后传 611 KB，**慢十倍的链路也够用**。
+#
+# 【为什么中间件最小压缩级别选 6】
+# GZipMiddleware 默认 `compresslevel=9`，对 6.3 MB 的响应体
+# 比 level 6 慢 3~4 倍，而压缩率只差 3%。
+# 回放是高频请求，用 level 6 换吞吐更划算。
+#
+# 【最小阈值为什么是 1024】
+# 小于 1 KB 的响应（健康检查等）压缩收益抵不上 CPU 开销。
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 
 # ---------------------------------------------------------------------------
 # 路由

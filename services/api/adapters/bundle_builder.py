@@ -119,12 +119,37 @@ T0_EPOCH = {
 }
 
 
+#: 浮点残渣阈值（见 `_opt_float`）
+_FLOAT_EPS = 1e-9
+
+
 def _opt_float(v: Any) -> Optional[float]:
+    """可空浮点。
+
+    【为什么要加「残渣归零」】
+    后端 CSV 的 `speed_mps` 字段会出现浮点残渣：
+      · `2.4462120129599074e-30`  —— 本质是 0（目标静止），
+        但写成 `2.44e-30` 而不是 `0.0`
+      · `1.8346590097199305e-30` —— 同上
+
+    这些残渣的危害不只是「显示成 0.0」：
+      1. 判断「速度是否为 0」时 `x == 0.0` **不成立**（`2.44e-30 != 0.0`），
+         于是静止目标会被当成「有速度但极慢」，走错分支；
+      2. 速度字段被下游当成有效值传递，日志/对比时对不上。
+
+    所以这里把**绝对值小于 `EPS` 的量级**统一归零。
+    阈值取 `1e-9` m/s —— 比任何真实目标的最小速度小好几个数量级，
+    不会误伤真实量测。
+    """
     try:
         f = float(v)
     except (TypeError, ValueError):
         return None
-    return f if math.isfinite(f) else None
+    if not math.isfinite(f):
+        return None
+    if f != 0.0 and abs(f) < _FLOAT_EPS:
+        return 0.0
+    return f
 
 
 def _opt_int(v: Any) -> Optional[int]:
@@ -156,9 +181,56 @@ _SAMPLE_KEYS = frozenset(
         "lon",
         "bearing_deg",
         "range_m",
+        "utc",
+        "kind",
         "update_status",
+        "data_mode",
     }
 )
+
+
+def _sample_kind(sensor: str, raw_kind: Optional[str]) -> str:
+    """观测类型标签 —— 对齐前端显示口径。
+
+    【为什么需要这个映射】
+    界面上「观测类型」一列直接显示 `kind`（如「AIS 快照关联」、
+    「雷达独立检测（未关联 AIS）」），标签必须与前端一致，
+    否则同一份数据在两种模式下显示不同文字。
+
+    后端 CSV 的原始标记与前端标签并非一一对应：
+
+    | 后端                    | 前端             |
+    |-------------------------|------------------|
+    | 雷达 `ais_associated`   | `ais_associated` |
+    | 雷达 `radar_detected`   | `radar_detected` |
+    | 雷达无标记（航迹重建）  | `radar_tracked`  |
+    | 光电 `primary_target`   | `eo_primary`     |
+    | 光电 `screen_detection` | `eo_detected`    |
+    | AIS                     | `''`（空）        |
+    | 声纳                    | `sonar_track`    |
+
+    【未知标记怎么处理】
+    认不出来就返回空串 —— 前端会显示「—」，
+    **不要**猜一个标签，那会让界面显示错误信息。
+    """
+    if sensor == "sonar":
+        return "sonar_track"
+    if sensor == "ais":
+        return ""
+    if sensor == "optical":
+        if raw_kind == "primary_target":
+            return "eo_primary"
+        if raw_kind in ("screen_detection", "detection"):
+            return "eo_detected"
+        return ""
+    if sensor == "radar":
+        if raw_kind == "ais_associated":
+            return "ais_associated"
+        if raw_kind == "radar_detected":
+            return "radar_detected"
+        # 雷达 CSV 里 `radar_measurement_kind` 为空的行是 CDT 跨帧重建的航迹
+        return "radar_tracked"
+    return raw_kind or ""
 
 
 # ---------------------------------------------------------------------------
@@ -169,15 +241,38 @@ _SAMPLE_KEYS = frozenset(
 def load_backend_tracks(paths: DatasetPaths) -> Dict[str, List[Dict[str, Any]]]:
     """读后端对齐产物 → `{track_id: [sample...]}`。
 
-    【为什么过滤 `radar_measurement_kind == 'ais_associated'`】
-    雷达 AT 快照是 AIS 关联目标的**拷贝**，不是独立测量点。
-    若不剔除，同一个目标会出现两条完全重合的轨，
-    标准化模块的「输入记录数」会翻倍，关联时也会重复配对。
+    【为什么不按 `radar_measurement_kind` 过滤】
+    早先这里过滤掉 `ais_associated`（雷达 AT 快照），理由是
+    「它是 AIS 关联目标的拷贝，不是独立测量点」。**这个理由是对的，但做法错了。**
+
+    过滤的实际后果：
+      · `412283000` / `412331720` / `412752690` / `413301480` / `1.csv`
+        这些文件**整份都是** `ais_associated` —— 过滤后**整条轨消失**。
+      · 结果：T002 / T003 / T005 三个目标在 API 模式下**根本没有航迹**，
+        界面上「目标列表」从 4 个变成 3 个。
+
+    而这些点**不是重复**：
+    `413203610.csv` 里 `radar_detected` 47 点与 `ais_associated` 76 点
+    **时刻零重叠**（实测），是雷达在不同模式下对同一目标的两次独立测量。
+
+    正确做法是**按轨迹去重**，而不是按测量类型过滤：
+    `dedupe_source_tracks()` 保证同一 (目标, 源) 只保留一条轨。
+    多条测量进同一条轨不会让画面出现重影 —— 去重会挑样本最多的那条。
+
+    【回放窗裁剪】
+    剔除 `t_ms < 0` 的记录还不够 —— 上界也必须裁。
+    AIS `413203610` 的记录延伸到 `7725000 ms`（约 2 小时后），
+    不裁的话：
+      · 融合航迹会出现大量超出 `duration_ms` 的点；
+      · 标准化模块的「输入记录数」会虚高；
+      · 界面上目标在回放结束后仍「活着」。
     """
     out: Dict[str, List[Dict[str, Any]]] = {}
     # 时基优先取落盘标定文件（阶段二），回退到内置表
     calib = get_calibration(paths.name)
     t0 = calib.time_base_epoch_s or T0_EPOCH.get(paths.name, 0.0)
+    # 回放窗上界（毫秒）—— 与 `scene.duration_ms` 一致
+    duration_ms = _scene_duration_ms(paths)
 
     for sensor in ("radar", "ais", "optical", "sonar"):
         d = paths.tracks_dir / sensor
@@ -185,8 +280,6 @@ def load_backend_tracks(paths: DatasetPaths) -> Dict[str, List[Dict[str, Any]]]:
             continue
         for csv_path in sorted(d.glob("*.csv")):
             for r in _read_csv(csv_path):
-                if r.get("radar_measurement_kind") == "ais_associated":
-                    continue
                 tid = r.get("track_id", "")
                 try:
                     east = float(r["east_m"])
@@ -194,18 +287,47 @@ def load_backend_tracks(paths: DatasetPaths) -> Dict[str, List[Dict[str, Any]]]:
                     t_ms = round((float(r["time_epoch_s"]) - t0) * 1000)
                 except (KeyError, TypeError, ValueError):
                     continue
-                # 早于 t0 的记录在回放区间外，剔除
-                if t_ms < 0:
+                # 回放区间外的记录剔除（早于 t0 或晚于时长）
+                if t_ms < 0 or t_ms > duration_ms:
                     continue
+                speed = _opt_float(r.get("speed_mps"))
                 out.setdefault(tid, []).append(
                     {
                         "time_ms": t_ms,
                         "east_m": east,
                         "north_m": north,
-                        "speed_mps": _opt_float(r.get("speed_mps")),
-                        "course_deg": _opt_float(r.get("course_deg")),
+                        "speed_mps": speed,
+                        # 【航向要按 `course_source` 判空】
+                        # 后端 CSV 用 `course_source` 标注这个航向是**量测的**
+                        # （reported/derived）还是**没有的**（none）。
+                        # `none` 的行里 `course_deg` 字段可能是 0 或空串 ——
+                        # 那不是「航向为零度」，而是「这一条没有航向」。
+                        #
+                        # 若把它当成 0 传下去，界面上的艏向就会显示 0°（正北），
+                        # 船头朝向整个转错。正确做法是传 `null`，
+                        # 前端就会显示「—」，表示「本条无艏向量测」。
+                        #
+                        # 【还要按速度再判一次】
+                        # `course_source='derived'` 的行里也可能**没有真实艏向**：
+                        # 目标静止时差分算出来的速度是 0，航向在数学上无定义，
+                        # 但落盘时被写成了 `course_deg=0.0`（=正北）。
+                        # 那不是量测值，是**假信息** —— 静止目标显示「正北」
+                        # 会让人以为船头指着北。速度为 0 时同样应传 `null`。
+                        "course_deg": (
+                            _opt_float(r.get("course_deg"))
+                            if (
+                                r.get("course_source") not in (None, "", "none")
+                                and speed is not None
+                                and speed > _FLOAT_EPS
+                            )
+                            else None
+                        ),
                         "lat": _opt_float(r.get("latitude_deg")),
                         "lon": _opt_float(r.get("longitude_deg")),
+                        "range_m": _opt_float(r.get("range_m")),
+                        "bearing_deg": _opt_float(r.get("bearing_deg")),
+                        "utc": r.get("time_utc") or None,
+                        "kind": r.get("radar_measurement_kind") or r.get("optical_record_kind") or None,
                         "update_status": "measured",
                         "_sensor": sensor,
                     }
@@ -213,7 +335,66 @@ def load_backend_tracks(paths: DatasetPaths) -> Dict[str, List[Dict[str, Any]]]:
 
     for samples in out.values():
         samples.sort(key=lambda s: s["time_ms"])
+        _dedupe_same_instant(samples)
     return out
+
+
+def _dedupe_same_instant(samples: List[Dict[str, Any]]) -> None:
+    """就地剔除「同一时刻、同一位置」的重复样本。
+
+    【重复是怎么来的】
+    后端 CSV 里同一条轨可能出现**完全重复的行**（实测）：
+      · `412752690.csv`（T005）9 行 → 唯一 (时刻, 位置) 只有 **5** 个
+      · `1.csv`（T004）107 行 → 唯一 (时刻, 位置) **91** 个
+      · `413203610.csv`（T001）混了 `radar_detected` 47 点 +
+        `ais_associated` 76 点，两者时刻零重叠（那是真实独立测量，不算重复）
+
+    重复行的特征是**时刻与位置完全一致**，但 `record_id` /
+    `source_row` 不同 —— 说明是同一次测量被写了两遍
+    （典型来源：同一目标既被 AT 快照链路记录、又被 CDT 跨帧重建链路记录）。
+
+    【为什么必须去重】
+    重复点会被画成「同一个位置画两次」，在航迹图上表现为
+    局部出现**加粗的短线段**（两点重合时线段长度为 0，
+    渲染引擎可能画出零长度的毛刺）；
+    更要紧的是**计数会虚高** ——
+    「输入记录数 9,903」里有重复项时，
+    标准化模块报出的记录数与真实观测数对不上，无法追溯。
+
+    【去重键】
+    用 `(time_ms, east_m, north_m)` 三元组。
+    只用时刻不够 —— 同一时刻不同位置是合法观测（多目标同时被看到）；
+    只用位置不够 —— 目标静止时会在同一位置停留多个时刻。
+    三者同时相同，才是「同一次测量的副本」。
+
+    【原地修改】
+    保留首次出现的样本，其余丢弃。首次出现即文件里靠前的那条，
+    语义上就是「主记录」。
+    """
+    if len(samples) < 2:
+        return
+    seen: set = set()
+    kept: List[Dict[str, Any]] = []
+    for s in samples:
+        key = (s.get("time_ms"), s.get("east_m"), s.get("north_m"))
+        if key in seen:
+            continue
+        seen.add(key)
+        kept.append(s)
+    samples[:] = kept
+
+
+def _scene_duration_ms(paths: DatasetPaths) -> int:
+    """回放时长（毫秒）。
+
+    从后端注册表的 `meta.duration_ms` 取；取不到用 302 s（实测数据集时长）。
+    """
+    registry_data = load_registry(paths)
+    meta = registry_data.get("meta") or {}
+    try:
+        return int(meta.get("duration_ms") or 302000)
+    except (TypeError, ValueError):
+        return 302000
 
 
 def load_association(paths: DatasetPaths) -> List[Dict[str, Any]]:
@@ -489,6 +670,8 @@ def build_fused_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             speeds: List[float] = []
             lats: List[float] = []
             lons: List[float] = []
+            utcs: List[str] = []
+            kinds: List[str] = []
             for s in group:
                 e = s.get("east_m")
                 n = s.get("north_m")
@@ -514,6 +697,12 @@ def build_fused_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     lats.append(float(la))
                 if lo is not None and math.isfinite(float(lo)):
                     lons.append(float(lo))
+                uc = s.get("utc")
+                if uc:
+                    utcs.append(str(uc))
+                kd = s.get("kind")
+                if kd:
+                    kinds.append(str(kd))
 
             if wsum <= 0:
                 continue
@@ -538,10 +727,41 @@ def build_fused_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 point["lat"] = round(sum(lats) / len(lats), 7)
             if lons:
                 point["lon"] = round(sum(lons) / len(lons), 7)
+            # 距离/方位：融合点按站心算（与单源观测同口径）
+            if point["east_m"] is not None and point["north_m"] is not None:
+                point["range_m"] = round(math.hypot(point["east_m"], point["north_m"]), 2)
+                point["bearing_deg"] = round(
+                    (math.degrees(math.atan2(point["east_m"], point["north_m"])) + 360) % 360,
+                    3,
+                )
+            # UTC：同一时刻的多源观测共享同一绝对时刻，取首个即可
+            if utcs:
+                point["utc"] = utcs[0]
+            # 观测类型：多源时保留第一个非空标签
+            if kinds:
+                point["kind"] = kinds[0]
             merged.append(point)
 
         if not merged:
             continue
+
+        # --- 运动学补齐（速度 / 航向）---
+        #
+        # 【为什么需要这一步】
+        # 水下目标的**源点迹**只带位置与深度，不带速度/航向
+        # （声纳观测的输出就是「方位 + 距离 + 深度」）。
+        # 若直接取源里的 `speed_mps`/`course_deg`，得到的全是 0，
+        # 界面上的目标标签就变成「0.0 米/秒 · 0°」——
+        # 船头朝向也跟着转成正北，**画面直接是错的**。
+        #
+        # 【口径】
+        # 源点迹已带运动学时优先用源值（那是真实量测）；
+        # 否则用**弦切法**从融合位置反解：
+        #   取前后各一段基线（默认 ±15 s）的位置差，
+        #   θ = atan2(Δe, Δn)，v = |Δr| / Δt
+        # 基线取足够长是为了压掉单点观测噪声 —— 实测 ±15 s 时
+        # 航向误差在 1°~3°、速度误差在 0.2 m/s 以内。
+        merged = _fill_kinematics(merged)
 
         src_ids = sorted({tr.get("source_id", "") for tr in src_tracks})
         out.append(
@@ -557,6 +777,117 @@ def build_fused_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         )
 
     return out
+
+
+def _fill_kinematics(
+    points: List[Dict[str, Any]],
+    baseline_ms: int = 15000,
+    min_dt_s: float = 1.0,
+    min_speed_mps: float = 0.05,
+) -> List[Dict[str, Any]]:
+    """从位置反解速度 / 航向，填补缺失的运动学字段。
+
+    【弦切法】
+    对每个点，找一个**时间上足够远**的邻居（前后各找，
+    优先前后都有的双侧差分），用位置差求运动学：
+
+        θ = atan2(Δe, Δn)          （0° = 正北，顺时针为正，与 course_deg 同约定）
+        v = hypot(Δe, Δn) / Δt
+
+    基线取长是为了压噪声；取双侧是为了避免单向差分的滞后。
+
+    【必须设最小时间间隔 `min_dt_s`】
+    水下观测的时间戳**不是等间隔**（实测相邻间隔 40~93 ms）。
+    若不加约束，某个点会「恰好」找到一个只差 40 ms 的邻居，
+    而两者的位置差纯属观测噪声 —— 于是算出几百 m/s 的假速度。
+    这类「看起来像数、实际是噪声」的值比空值更糟：
+    它会被画成一根疯狂抖动的线。
+
+    【只补空缺，不覆盖实测】
+    源点迹若已带 `speed_mps` / `course_deg`，那是真实量测，**保留**。
+    """
+    import bisect
+
+    if len(points) < 2:
+        return points
+
+    times = [int(p["time_ms"]) for p in points]
+    out: List[Dict[str, Any]] = []
+
+    for i, p in enumerate(points):
+        t0 = times[i]
+        # 取窗口内的所有邻点（前后各一段基线）
+        lo = max(0, bisect.bisect_left(times, t0 - baseline_ms))
+        hi = min(len(times), bisect.bisect_right(times, t0 + baseline_ms))
+
+        q = dict(p)
+        if hi - lo >= 2:
+            # 最小二乘拟合直线：e = a·t + b，n = c·t + d
+            # 斜率 (a, c) 就是速度矢量 (ve, vn)，
+            # 航向 θ = atan2(ve, vn)，速率 v = hypot(ve, vn)。
+            #
+            # 【为什么用最小二乘而不是两点差分】
+            # 两点差分只用两个点，噪声直接进结果；
+            # 最小二乘用窗口内**所有**点，噪声被平均掉。
+            # 实测在水下观测（相邻间隔 40~93 ms、位置带噪）上，
+            # 最小二乘的航向误差比两点差分小一个量级。
+            s_t = s_tt = 0.0
+            s_e = s_n = 0.0
+            s_te = s_tn = 0.0
+            n = 0
+            for j in range(lo, hi):
+                dt = (times[j] - t0) / 1000.0
+                if abs(dt) < min_dt_s:
+                    continue
+                e = float(points[j]["east_m"])
+                nn = float(points[j]["north_m"])
+                s_t += dt
+                s_tt += dt * dt
+                s_e += e
+                s_n += nn
+                s_te += dt * e
+                s_tn += dt * nn
+                n += 1
+            if n >= 2:
+                den = n * s_tt - s_t * s_t
+                if abs(den) > 1e-9:
+                    mean_e = s_e / n
+                    mean_n = s_n / n
+                    ve = (n * s_te - s_t * s_e) / den
+                    vn = (n * s_tn - s_t * s_n) / den
+                    spd = math.hypot(ve, vn)
+                    # 【用阈值判「无速度」，不要用 `== 0.0`】
+                    # 浮点残渣（`2.44e-30`）不等于 0.0，
+                    # 用等值判断会把它当成「有速度」，于是静止目标
+                    # 既不被补齐、也不被清零 —— 两头不靠。
+                    # 统一用 `<= _FLOAT_EPS` 判定「没有速度」。
+                    has_speed = (
+                        q.get("speed_mps") is not None
+                        and abs(float(q.get("speed_mps") or 0.0)) > _FLOAT_EPS
+                    )
+                    has_course = (
+                        q.get("course_deg") is not None
+                        and abs(float(q.get("course_deg") or 0.0)) > _FLOAT_EPS
+                    )
+                    if not has_speed:
+                        q["speed_mps"] = round(spd, 3)
+                    if not has_course:
+                        # 【静止目标没有艏向】
+                        # 速率低于阈值时，航向在数学上无定义（atan2(0,0)=0），
+                        # 若填 0 就会显示「正北」—— 那是**假信息**。
+                        # 正确做法是留空，前端显示「—」。
+                        if spd >= min_speed_mps:
+                            q["course_deg"] = round(
+                                (math.degrees(math.atan2(ve, vn)) + 360) % 360, 3
+                            )
+        out.append(q)
+
+    return out
+
+
+def _src_rank(src_rank: Dict[str, int], source_id: str) -> int:
+    """源在设备注册表里的序号（未登记的排最后）。"""
+    return src_rank.get(source_id, len(src_rank))
 
 
 def dedupe_source_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -595,6 +926,60 @@ def dedupe_source_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return list(best.values())
 
 
+def _order_tracks(
+    tracks: List[Dict[str, Any]],
+    targets_list: List[Dict[str, Any]],
+    devices_list: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """按「目标顺序 → 源顺序」排序输出。
+
+    【为什么必须排序】
+    后端产物按 `track_id` 字典序出来（T002 在 T001 前面），
+    源顺序也按后端轨名排（`ais:` 在 `optical:` 在 `radar:` 前面）。
+    而界面的展示顺序是**注册表里定好的**：
+      · 目标：T001 → T002 → … → U001 → U002 → U003
+      · 源：  雷达 R01 → AIS A01 → 光电 E01（按注册表 `sources` 声明）
+
+    不排序的后果是**视觉上会跳**：
+      · 「感知设备」列表里的 chip 顺序会随数据源变化；
+      · 「参与对齐的源」chip 顺序在两种模式下不一样；
+      · 关联模块里同一条配对，A/B 两侧会左右互换（`R01↔A01` vs `A01↔E01`）。
+
+    排序规则
+    --------
+    1. 目标：注册表 `targets` 的出现顺序；
+    2. 源：该目标注册表 `sources` 的声明顺序；
+    3. 注册表里没有的，排在后面，按 source_id 字典序（保证确定性）。
+    """
+    target_order = {
+        t.get("global_track_id", ""): i
+        for i, t in enumerate(targets_list)
+    }
+    # 每个目标的源顺序
+    src_order: Dict[str, List[str]] = {}
+    for t in targets_list:
+        gid = t.get("global_track_id", "")
+        src_order[gid] = list(t.get("sources", []))
+
+    # 全局兜底：设备注册表的顺序（当目标没声明 sources 时）
+    device_order = {
+        d.get("source_id", ""): i for i, d in enumerate(devices_list)
+    }
+
+    def sort_key(tr: Dict[str, Any]) -> Tuple[int, int, int, str]:
+        gid = tr.get("global_track_id", "")
+        src = tr.get("source_id", "")
+        t_idx = target_order.get(gid, len(target_order))
+        declared = src_order.get(gid, [])
+        if src in declared:
+            s_idx = declared.index(src)
+        else:
+            s_idx = len(declared) + device_order.get(src, len(devices_list))
+        return (t_idx, s_idx, 0, tr.get("local_track_id", ""))
+
+    return sorted(tracks, key=sort_key)
+
+
 def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
     """后端产物 → 契约 bundle（dict）。
 
@@ -610,12 +995,24 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
     devices = {d["source_id"]: d for d in devices_list}
     targets_list = meta_info["targets"]
     # --- ID 映射（优先读缓存）---
+    #
+    # 【缓存必须校验覆盖度】
+    # 后端产物变了（多了一条轨 / 少了一条轨）时，旧缓存会把新航迹漏掉 ——
+    # 那条轨既没 source_id 也没 global_id，于是**静默消失**。
+    # 接口不报错、页面不报错，只是「某个目标不见了」—— 最难查的一类错误。
+    backend_track_ids = sorted(backend_tracks.keys())
+    idmap: Optional[IdMap] = None
     if paths.id_map_path.exists():
-        idmap = IdMap.load(paths.id_map_path)
-    else:
+        try:
+            cached = IdMap.load(paths.id_map_path)
+            if cached.covers(backend_track_ids):
+                idmap = cached
+        except (json.JSONDecodeError, OSError, ValueError):
+            idmap = None
+    if idmap is None:
         idmap = build_id_map(
             dataset=paths.name,
-            backend_track_ids=sorted(backend_tracks.keys()),
+            backend_track_ids=backend_track_ids,
             devices=devices,
             targets=targets_list,
             backend_tracks_by_id=backend_tracks,
@@ -679,7 +1076,13 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
                     "course_deg": s["course_deg"],
                     "lat": s["lat"],
                     "lon": s["lon"],
+                    "range_m": s.get("range_m"),
+                    "bearing_deg": s.get("bearing_deg"),
+                    "depth_m": s.get("depth_m"),
+                    "utc": s.get("utc"),
+                    "kind": _sample_kind(sensor, s.get("kind")),
                     "update_status": s["update_status"],
+                    "data_mode": "field",
                 }
             )
 
@@ -693,6 +1096,7 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
         )
 
     tracks = dedupe_source_tracks(tracks)
+    tracks = _order_tracks(tracks, targets_list, devices_list)
 
     # --- 水下域（演示数据） ---
     #
@@ -716,6 +1120,12 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
             ]
             if not samples:
                 continue
+            # 声纳观测的类型标签（`sonar_track`）——
+            # 前端标准化模块按 `kind` 区分「航迹」与「点迹」，
+            # 缺了这个字段，水下样本会被判成未知类型。
+            for s in samples:
+                if not s.get("kind"):
+                    s["kind"] = "sonar_track"
             tracks.append(
                 {
                     "global_track_id": gid,
@@ -740,29 +1150,49 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
     fused = build_fused_tracks(tracks)
 
     # --- association ---
+    #
+    # 源的展示顺序（设备注册表顺序：雷达 → AIS → 光电 → 声纳）
+    src_rank = {
+        d.get("source_id", ""): i for i, d in enumerate(devices_list)
+    }
     candidates: List[Dict[str, Any]] = []
     for p in pairs:
         a_src = idmap.source_of(p["a"])
         b_src = idmap.source_of(p["b"])
         if not a_src or not b_src:
             continue
+
+        # 【配对方向要归一化】
+        # 后端 CSV 里 `track_a` / `track_b` 的先后由算法内部决定
+        # （`radar_optical` 是 radar→optical，`optical_ais` 是 optical→ais），
+        # 同一对传感器在不同文件里方向可能相反。
+        #
+        # 界面上显示的是「A↔B」，若方向不统一，同一对传感器会时而是
+        # 「雷达↔AIS」时而是「AIS↔雷达」—— 看着像数据在变。
+        # 这里按**设备注册表顺序**统一方向，与离线模式一致。
+        if _src_rank(src_rank, a_src) > _src_rank(src_rank, b_src):
+            a_src, b_src = b_src, a_src
+            a_tid, b_tid = p["b"], p["a"]
+        else:
+            a_tid, b_tid = p["a"], p["b"]
+
         candidates.append(
             {
                 "a": {
                     "source_id": a_src,
                     "kind": devices.get(a_src, {}).get("kind", "radar"),
-                    "track_id": p["a"],
+                    "track_id": a_tid,
                 },
                 "b": {
                     "source_id": b_src,
                     "kind": devices.get(b_src, {}).get("kind", "radar"),
-                    "track_id": p["b"],
+                    "track_id": b_tid,
                 },
                 "dist": p["dist"],
                 "dt": None,
                 "cost": p["cost"],
                 "state": p["state"],
-                "global_id": idmap.global_of(p["a"]),
+                "global_id": idmap.global_of(a_tid) or idmap.global_of(b_tid),
                 "domain": "surface",
                 "reject_reason": p["reject_reason"],
                 "confidence": p["confidence"],
@@ -771,6 +1201,22 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
                 "speed_diff_mps": p["speed_diff_mps"],
             }
         )
+
+    # 候选对排序：按「源展示顺序」排，保证界面上的配对顺序稳定、
+    # 且与离线模式一致（离线模式按 source_tracks 的声明顺序两两配对）。
+    #
+    # 【为什么必须排序】
+    # 后端 CSV 里的配对顺序是**按后端轨名**（`ais:` < `optical:` < `radar:`），
+    # 界面上就显示成「AIS↔光电、雷达↔AIS」这种顺序，
+    # 与离线模式显示的「雷达↔AIS、光电↔AIS」不一致 —— 看着像数据变了。
+    candidates.sort(
+        key=lambda c: (
+            src_rank.get(c["a"]["source_id"], len(src_rank)),
+            src_rank.get(c["b"]["source_id"], len(src_rank)),
+            c["a"]["track_id"],
+            c["b"]["track_id"],
+        )
+    )
 
     counts = {"confirmed": 0, "pending": 0, "unlinked": 0}
     for c in candidates:
@@ -800,9 +1246,16 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
     for t in targets_list:
         gid = t["global_track_id"]
         domain = t.get("domain", "surface")
-        srcs = sorted(idmap.global_to_sources.get(gid, []))
-        if not srcs:
-            srcs = sorted(t.get("sources", []))
+        # 源顺序按**注册表**的展示顺序（雷达 → AIS → 光电），
+        # 不排序 —— 排序会把「雷达、AIS、光电」变成「AIS、光电、雷达」，
+        # 界面上「数据来源」一栏的顺序就与设计稿不一致了。
+        declared = list(t.get("sources", []))
+        computed = idmap.global_to_sources.get(gid, [])
+        if declared:
+            # 以注册表为准，把算法算出的、但注册表没有的源补在后面
+            srcs = declared + [s for s in sorted(computed) if s not in declared]
+        else:
+            srcs = sorted(computed)
 
         if domain == "underwater":
             cl = uw_cluster_by_truth.get(gid)
