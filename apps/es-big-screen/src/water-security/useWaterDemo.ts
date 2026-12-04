@@ -16,6 +16,7 @@ import {
   formatOffset,
   formatShort,
   liveDataMs,
+  setTimeBase,
 } from '@/water-security/integration/live-clock'
 
 const dataRef = shallowRef<any>(null)
@@ -123,6 +124,20 @@ async function ensureData(assetBase: string): Promise<any> {
         throw new Error(`${API_UNAVAILABLE_MSG}：后端未发现任何可用数据集`)
       }
       const bundle = await fetchSnapshot(health.default_dataset, 0)
+
+      /**
+       * 【时基统一 —— 必须在这里做，且必须在渲染任何绝对时间之前】
+       *
+       * 后端的 `meta.time_base_epoch_s` 是**权威时基**
+       * （源自 `config/datasets/{dataset}/calibration.json`）。
+       * 前端原先用本地常量按**浏览器本地时区**解析，
+       * 与后端按 UTC 的解读差 8 小时。
+       *
+       * 必须在 `adaptBundle` 之后、任何 `dataMsToEpoch` 调用之前设置，
+       * 否则首帧算出来的绝对时间就是错的。
+       */
+      setTimeBase(bundle.meta?.time_base_epoch_s)
+
       const d = adaptBundle(bundle)
       cached = d
       dataRef.value = d

@@ -21,27 +21,80 @@
  * 播放头随墙钟前进，超出末端后数据从头循环（表现为持续滚动的监控回放）。
  */
 
-/** 数据集时基：2025-03-05 10:35:38 本地时间 */
+/**
+ * 数据集时基：2025-03-05 10:35:38
+ *
+ * 【这是兜底值，不是权威值】
+ * 权威时基由**后端**通过 `meta.time_base_epoch_s` 给出
+ * （源自 `config/datasets/{dataset}/calibration.json`）。
+ *
+ * 【为什么必须由后端给 —— 一个真实的 8 小时 bug】
+ * 后端 CSV 的 `time_utc` 字段写的是 `'2025-03-05 10:35:38'`，
+ * 配套的 `time_epoch_s = 1741170938.0`，即**按 UTC 解读**。
+ * 而前端原先写死 `'2025-03-05T10:35:38'`，
+ * 浏览器按**本地时区**解析 —— 东八区得到 `1741142138000`，
+ * 与后端差 **8 小时**，界面上的绝对时间全线错位。
+ *
+ * 本地常量仅在离线模式（`VITE_USE_API=0`）或后端未给时基时兜底。
+ */
 export const DATASET_EPOCH_ISO = '2025-03-05T10:35:38'
 
-/** 数据集时基的 epoch 毫秒 */
+/**
+ * 兜底时基的 epoch 毫秒。
+ *
+ * 【注意时区】
+ * 这个字符串**没有时区后缀**，按 JS 规范会被当作**本地时间**解析。
+ * 若要严格等价于后端的 UTC 解读，应写 `2025-03-05T10:35:38Z`。
+ * 但离线模式的静态数据本身就是按本地口径生成的，
+ * 保持现状可避免离线回放出现新的偏移。
+ */
 export const DATASET_EPOCH_MS = new Date(DATASET_EPOCH_ISO).getTime()
 
 /** 数据集总时长（毫秒） */
 export const DATASET_DURATION_MS = 302000
 
+/* ---------------------------------------------------------------------------
+ * 运行时时基（由后端 meta 覆盖）
+ * ------------------------------------------------------------------------- */
+
+/**
+ * 当前生效的时基（epoch 毫秒）。
+ *
+ * 初始为兜底常量；API 模式拿到 bundle 后由 `setTimeBase()` 覆盖。
+ */
+let runtimeEpochMs = DATASET_EPOCH_MS
+
+/**
+ * 设置运行时时基。
+ *
+ * @param epochSeconds 后端给出的 `meta.time_base_epoch_s`（epoch **秒**）
+ * @returns 是否设置成功（非法值返回 false，保留兜底）
+ */
+export function setTimeBase(epochSeconds: number | null | undefined): boolean {
+  if (typeof epochSeconds !== 'number' || !Number.isFinite(epochSeconds) || epochSeconds <= 0) {
+    return false
+  }
+  runtimeEpochMs = Math.round(epochSeconds * 1000)
+  return true
+}
+
+/** 当前生效的时基（epoch 毫秒） */
+export function getTimeBaseMs(): number {
+  return runtimeEpochMs
+}
+
 /**
  * 数据集内时刻 → 绝对时间戳。
  */
 export function dataMsToEpoch(dataMs: number): number {
-  return DATASET_EPOCH_MS + dataMs
+  return runtimeEpochMs + dataMs
 }
 
 /**
  * 绝对时间戳 → 数据集内时刻（超界则取模循环）。
  */
 export function epochToDataMs(epochMs: number): number {
-  const rel = epochMs - DATASET_EPOCH_MS
+  const rel = epochMs - runtimeEpochMs
   if (rel < 0) return 0
   return rel % DATASET_DURATION_MS
 }

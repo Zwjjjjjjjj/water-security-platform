@@ -1,0 +1,54 @@
+# 系统级部署用的 unit 文件。
+#
+# 【本文件什么时候用】
+# 当前开发环境是容器（PID 1 是平台 bash entrypoint，systemd 不可用），
+# 所以本地用 `scripts/api-watchdog.sh` 的看门狗循环。
+#
+# 但**交付环境**（甲方机房 / K8s / 裸机）大概率用 systemd。
+# 这个 unit 就是给那些环境用的 —— 不用再写一遍。
+#
+# 【安装】
+#   sudo cp deploy/water-security-api.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now water-security-api
+#
+# 【与看门狗的关系】
+# systemd 自带 `Restart=always` + `RestartSec`，**不要再叠加看门狗**，
+# 否则两个进程会互相抢端口。
+# 所以本 unit 里没有看门狗逻辑 —— 它自己就是守护。
+[Unit]
+Description=水域安防数字孪生平台 · 算法服务 (FastAPI)
+After=network.target
+# 有其它服务依赖时在这里声明
+# Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/water-security-platform
+
+Environment="PYTHONPATH=/root/water-security-platform/services"
+Environment="API_HOST=0.0.0.0"
+Environment="API_PORT=8000"
+Environment="API_LOG=/var/log/water-security-api.log"
+
+# 【为什么用绝对路径的 python3】
+# systemd 的 PATH 与登录 shell 不同（没有 conda 的 shims），
+# 用相对路径 `python3` 会命中系统 python，缺 fastapi/uvicorn。
+ExecStart=/usr/bin/env bash -lc 'exec python3 -m uvicorn api.main:app --host ${API_HOST} --port ${API_PORT}'
+
+# 【为什么要有 Restart】
+# 后端进程可能因为 OOM / 依赖异常退出，必须自动拉起，
+# 否则前端就永久显示「算法服务不可用」。
+Restart=always
+RestartSec=5
+
+# 优雅停机：先停止接收新请求，再等现有请求做完
+KillSignal=SIGINT
+TimeoutStopSec=30
+
+StandardOutput=append:/var/log/water-security-api.log
+StandardError=append:/var/log/water-security-api.log
+
+[Install]
+WantedBy=multi-user.target

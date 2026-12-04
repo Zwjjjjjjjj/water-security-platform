@@ -59,7 +59,7 @@ export interface Candidate {
   b: CandidateSide
   /** 空间残差（米）。后端取重叠段中位值 */
   dist?: number | null
-  /** 时间残差（毫秒） */
+  /** 时间残差（毫秒）。重叠段内逐配对点「另一方经过基准位置的时刻 − 基准时刻」的中位数；正值表示另一方更晚观测到同一位置。以 track_a 为基准。不可信时为 null（样本 < 3 / 插值跨度 > 300s / 时间范围不相交） */
   dt?: number | null
   /** 综合代价，越小越像同一目标 */
   cost?: number | null
@@ -155,6 +155,8 @@ export interface Meta {
   time_ms: number
   /** 数据集总时长 */
   duration_ms: number
+  /** 数据集时基（t=0 对应的 epoch 秒）。前端据此把回放时刻换算成绝对时间，不再用本地常量——避免时区歧义导致 8 小时偏差 */
+  time_base_epoch_s?: number
   /** 生成时刻 ISO8601 */
   generated_at?: string
   /** 后端算法版本标识 */

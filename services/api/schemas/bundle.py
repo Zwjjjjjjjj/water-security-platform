@@ -51,6 +51,10 @@ class Meta(BaseModel):
     domain: BundleDomain = Field(description="本次快照覆盖的域")
     time_ms: int = Field(ge=0, description="回放时刻（数据集内相对时基）")
     duration_ms: int = Field(ge=0, description="数据集总时长")
+    time_base_epoch_s: Optional[float] = Field(
+        default=None,
+        description="数据集时基（t=0 对应的 epoch 秒）。前端据此换算绝对时间",
+    )
     generated_at: Optional[str] = Field(default=None, description="生成时刻 ISO8601")
     pipeline_version: Optional[str] = Field(default=None)
     source: MetaSource = Field(description="backend=实时组装；cache=命中预生成缓存")

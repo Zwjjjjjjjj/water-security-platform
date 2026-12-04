@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from .assoc_rules import get_rules
 from .bias import get_calibration, rotate_enu
+from .pair_dt import compute_pair_dts
 from .coordinates import enu_to_uv
 from .id_map import IdMap, build_id_map, build_primary_ownership
 from .underwater_assoc import (
@@ -121,6 +122,26 @@ T0_EPOCH = {
 
 #: 浮点残渣阈值（见 `_opt_float`）
 _FLOAT_EPS = 1e-9
+
+
+def _time_base_epoch_s(dataset: str) -> Optional[float]:
+    """取数据集时基（t=0 对应的 epoch 秒）。
+
+    【为什么必须有这个函数】
+    前端原先用**本地常量** `DATASET_EPOCH_ISO = '2025-03-05T10:35:38'`，
+    浏览器按本地时区解析 —— 在东八区得到 epoch `1741142138000`；
+    而后端 CSV 的 `time_utc` 字段写的是 `'2025-03-05 10:35:38'`，
+    被当作 **UTC**，对应 epoch `1741170938000`。
+    两者差 **8 小时**，界面上的绝对时间全线错位。
+
+    唯一可靠的来源是标定文件里那个**明确的 epoch 数值**，
+    所以这里统一从 `calibration.json` 取，取不到才回退内置表。
+    """
+    calib = get_calibration(dataset)
+    if calib.time_base_epoch_s:
+        return float(calib.time_base_epoch_s)
+    fallback = T0_EPOCH.get(dataset)
+    return float(fallback) if fallback else None
 
 
 def _opt_float(v: Any) -> Optional[float]:
@@ -1155,13 +1176,26 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
     src_rank = {
         d.get("source_id", ""): i for i, d in enumerate(devices_list)
     }
+
+    # --- dt（候选对时间差）---
+    #
+    # 【为什么要单独算】
+    # 后端 `associate.py` 的 `pair_score()` 把一条航迹插值到另一条的
+    # 时间轴上算空间残差，只把 `median_m / overlap` 落盘，
+    # **时间差从未保存**。M3 的验收要求 dt，
+    # 所以这里用同一套算法参数 + 同一份标定重新复算。
+    #
+    # 【dt 的口径】
+    #   单位：秒；方向：以 track_a 为基准，`t_b − t_a`；
+    #   不可信时保留 null（样本太少 / 跨度太大 / 时间不相交）。
+    dt_map = compute_pair_dts(str(paths.tracks_dir), paths.name, pairs)
+
     candidates: List[Dict[str, Any]] = []
     for p in pairs:
         a_src = idmap.source_of(p["a"])
         b_src = idmap.source_of(p["b"])
         if not a_src or not b_src:
             continue
-
         # 【配对方向要归一化】
         # 后端 CSV 里 `track_a` / `track_b` 的先后由算法内部决定
         # （`radar_optical` 是 radar→optical，`optical_ais` 是 optical→ais），
@@ -1176,6 +1210,18 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
         else:
             a_tid, b_tid = p["a"], p["b"]
 
+        # dt 以 track_a 为基准；方向被归一化后要同步翻转符号。
+        #
+        # 【单位换算】
+        # `pair_dt` 用**秒**（与 `time_epoch_s` 同一时间轴），
+        # 而契约 `Candidate.dt` 的单位是**毫秒**。
+        # 这里统一转成毫秒再输出，避免契约与实现口径不一致。
+        _dt_raw = dt_map.get((p["a"], p["b"])) or {}
+        _dt_s = _dt_raw.get("dt_s")
+        if _dt_s is not None and (a_tid, b_tid) != (p["a"], p["b"]):
+            _dt_s = -_dt_s
+        _dt = None if _dt_s is None else round(_dt_s * 1000.0, 1)
+
         candidates.append(
             {
                 "a": {
@@ -1189,7 +1235,7 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
                     "track_id": b_tid,
                 },
                 "dist": p["dist"],
-                "dt": None,
+                "dt": _dt,
                 "cost": p["cost"],
                 "state": p["state"],
                 "global_id": idmap.global_of(a_tid) or idmap.global_of(b_tid),
@@ -1367,6 +1413,15 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
             "domain": "surface",
             "time_ms": time_ms,
             "duration_ms": scene_meta.get("duration_ms", 302000),
+            # 【时基透出】
+            # 前端原来用本地常量 `DATASET_EPOCH_ISO = '2025-03-05T10:35:38'`，
+            # 浏览器按**本地时区**解析（+08 → epoch 1741142138000），
+            # 而后端把同一时刻当 **UTC**（epoch 1741170938000）——
+            # 两者差 **8 小时**，界面上的绝对时间全线错位。
+            #
+            # 这里把标定文件里的权威 epoch 值透出，前端据此换算，
+            # 时区歧义从根上消除。
+            "time_base_epoch_s": _time_base_epoch_s(paths.name),
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "pipeline_version": "target_standardization@1.0",
             "source": "backend",
