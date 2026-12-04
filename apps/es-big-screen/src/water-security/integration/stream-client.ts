@@ -1,0 +1,235 @@
+/**
+ * 流式回放客户端 —— 把后端 WS 的消息接进前端 store。
+ *
+ * 【与既有 `api-client.ts` 的关系】
+ * `api-client.ts` 里的 `RealtimeClient` 是**裸的传输层**（连、重连、发）。
+ * 本模块是**语义层**：拆信封、查丢包、把观测写进 store。
+ * 分开是为了让传输层可以被别的场景复用（比如未来的告警专用连接）。
+ *
+ * 【D1 决策的口径】
+ * > 后端决定回放进度，前端保留 RAF 做画面插值。
+ * > 现有离线回放继续用前端时钟。进入流式回放后，
+ * > 后端会话负责播放进度，前端收到观测就更新状态。
+ *
+ * 所以这里的职责边界是：
+ * - **tick** → 只用来**校准**前端播放头（消除累积漂移），不接管播放
+ * - **observation** → 立即写进 store，前端按观测到达**更新状态**
+ * - 前端 RAF 仍然跑，负责 60fps 的画面插值
+ *
+ * 【丢包处理 —— 这是本模块最重要的逻辑】
+ * 流消息带 `seq`，客户端记住最大 seq。
+ * 收到 `seq != last_seq + 1` 说明中间有消息丢了
+ * （慢客户端队列溢出 / 网络抖动 / 服务重启）。
+ * 此时**不能**拿残缺数据继续渲染 ——
+ * 界面会画出「看起来正常但其实少了一条航迹」的画面。
+ * 正确做法：**重新拉取当前状态**（`/api/snapshot` + `/api/alerts`）。
+ */
+
+import { reactive } from 'vue'
+import { API_BASE, RealtimeClient, fetchSnapshot } from './api-client'
+import type { ServerMessage } from './api-client'
+
+/** 后端流消息信封 —— 字段与 `services/api/stream/protocol.py` 一致 */
+export interface StreamEnvelope {
+  type: string
+  stream_id: string
+  seq: number
+  ts_ms: number
+  data: any
+}
+
+/** 一条观测 —— 与后端 `Observation.to_dict()` 一致 */
+export interface StreamObservation {
+  obs_id: string
+  time_ms: number
+  source_id: string
+  target_id?: string
+  east_m?: number
+  north_m?: number
+  lat?: number
+  lon?: number
+  depth_m?: number
+  speed_mps?: number
+  course_deg?: number
+  source_track_id?: string
+}
+
+export type StreamStatus = 'idle' | 'connecting' | 'live' | 'offline' | 'recovering'
+
+/** 流会话状态 —— 供界面显示「实时回放」徽标与统计 */
+export const streamState = reactive({
+  status: 'idle' as StreamStatus,
+  streamId: '',
+  dataset: '',
+  /** 已收到的观测条数 */
+  observationCount: 0,
+  /** 最近一次消息的 seq */
+  lastSeq: -1,
+  /** 检测到的序号缺口次数 */
+  gapCount: 0,
+  /** 最近一次消息到达延迟（毫秒，服务端 ts_ms → 本地） */
+  lastLatencyMs: 0,
+  /** 服务端权威回放时刻 */
+  serverTimeMs: 0,
+  /** 数据集时长 */
+  durationMs: 0,
+  /** 最近一次错误 */
+  lastError: '' as string,
+})
+
+/**
+ * 观测累积缓冲 —— 按 source_id 存最近位置。
+ *
+ * 【为什么按源存「最近一条」而不是全部历史】
+ * 实时模式的画面只需要每个源的**当前**位置。
+ * 保留全部历史会让内存随回放时长线性增长，
+ * 且旧位置与新位置在同一个图层里会画出一堆拖影。
+ * 历史航迹由 `GET /api/snapshot` 的完整 bundle 负责。
+ */
+export const livePositions = reactive<Record<string, StreamObservation>>({})
+
+let client: RealtimeClient | null = null
+let started = false
+
+/** 丢包后重新拉取状态的回调 —— 由 useWaterDemo 注入 */
+let onResync: (() => Promise<void>) | null = null
+
+/**
+ * 设置重同步回调。
+ *
+ * 【为什么用注入而不是直接 import】
+ * `useWaterDemo.ts` 与本模块互相 import 会形成循环依赖，
+ * 在 ESM 下初始化顺序不确定，容易拿到 `undefined`。
+ */
+export function setResyncHandler(fn: () => Promise<void>): void {
+  onResync = fn
+}
+
+/**
+ * 处理一条流消息。
+ *
+ * 导出以便测试直接喂数据，不必真的连 WS。
+ */
+export function handleStreamMessage(msg: ServerMessage): void {
+  const env = msg as unknown as StreamEnvelope
+  if (!env || typeof env.type !== 'string') return
+
+  // -- 丢包检测 --
+  //
+  // 【为什么只在 observation 上严格检查】
+  // seq 是**流内**递增的。不同类型的消息共用同一个序列，
+  // 所以只要检查「seq 是否连续」就能覆盖所有类型。
+  // 缺口出现 → 需要重新拉状态。
+  if (streamState.lastSeq >= 0 && env.seq !== streamState.lastSeq + 1) {
+    streamState.gapCount += 1
+    void resync()
+  }
+  if (env.seq > streamState.lastSeq) {
+    streamState.lastSeq = env.seq
+  }
+
+  // -- 到达延迟 --
+  if (env.ts_ms) {
+    streamState.lastLatencyMs = Math.max(0, Date.now() - env.ts_ms)
+  }
+
+  switch (env.type) {
+    case 'hello': {
+      streamState.streamId = env.data?.stream_id ?? env.stream_id
+      streamState.dataset = env.data?.dataset ?? ''
+      streamState.durationMs = env.data?.duration_ms ?? 0
+      streamState.serverTimeMs = env.data?.time_ms ?? 0
+      break
+    }
+    case 'tick': {
+      // 只用于校准播放头 —— 不接管播放
+      streamState.serverTimeMs = env.data?.time_ms ?? streamState.serverTimeMs
+      break
+    }
+    case 'observation': {
+      const obs = env.data as StreamObservation
+      if (!obs || !obs.source_id) break
+      livePositions[obs.source_id] = obs
+      streamState.observationCount += 1
+      break
+    }
+    case 'alert': {
+      // M7 阶段接入
+      break
+    }
+    case 'alert_ack': {
+      break
+    }
+    case 'error': {
+      streamState.lastError = env.data?.message ?? '未知错误'
+      break
+    }
+    default:
+      break
+  }
+}
+
+/**
+ * 重新拉取当前状态 —— 丢包或重连后调用。
+ */
+export async function resync(): Promise<void> {
+  if (streamState.status === 'recovering') return
+  streamState.status = 'recovering'
+  try {
+    if (onResync) {
+      await onResync()
+    } else {
+      // 兜底：至少把 bundle 拉回来
+      await fetchSnapshot(undefined, 0)
+    }
+  } catch (e: any) {
+    streamState.lastError = `重同步失败：${e?.message || e}`
+  } finally {
+    streamState.status = 'live'
+  }
+}
+
+/**
+ * 建立流连接。
+ *
+ * @param dataset 数据集名
+ */
+export function connectStream(dataset: string): void {
+  if (started) return
+  started = true
+
+  client = new RealtimeClient(
+    handleStreamMessage,
+    (status) => {
+      streamState.status = status
+      if (status === 'offline') {
+        // 断线后重连时，序号会从服务端当前 seq 继续 ——
+        // 中间那段是**丢了**的，所以重连后必须重新拉状态。
+        void resync()
+      }
+    },
+  )
+  client.connect(dataset, 0)
+}
+
+/** 断开流连接（页面卸载时调用）。 */
+export function disconnectStream(): void {
+  client?.close()
+  client = null
+  started = false
+  streamState.status = 'idle'
+}
+
+/**
+ * 用 tick 校准前端播放头。
+ *
+ * 【D1：前端保留 RAF 做画面插值，后端只提供校准】
+ * 前端本地 RAF 推进的 `time_ms` 会随运行时长累积微小误差。
+ * 这个函数返回「后端时刻 - 前端时刻」的差值，
+ * 供播放头循环做一次**小幅修正**（而不是直接跳到后端时刻 ——
+ * 直接跳会让画面在每次校准时抖一下）。
+ */
+export function getClockDrift(localTimeMs: number): number {
+  if (!streamState.serverTimeMs) return 0
+  return streamState.serverTimeMs - localTimeMs
+}

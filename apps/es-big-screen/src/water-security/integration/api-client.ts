@@ -202,14 +202,34 @@ export async function fetchTargetTrack(
 // WebSocket（实时推送）
 // ---------------------------------------------------------------------------
 
-/** 服务端 → 客户端消息 */
-export type ServerMessage =
-  | { type: 'snapshot'; dataset: string; time_ms: number; payload: ScenarioBundle }
-  | { type: 'observation'; data: any }
-  | { type: 'fused_track'; data: any }
-  | { type: 'alert'; data: Event }
-  | { type: 'quality'; data: Quality }
-  | { type: 'pong' }
+/**
+ * 服务端 → 客户端消息（统一信封）。
+ *
+ * 【与后端 `services/api/stream/protocol.py` 一一对应】
+ * 后端把所有消息包成统一信封：
+ * ```
+ * { "type": ..., "stream_id": ..., "seq": N, "ts_ms": ..., "data": {...} }
+ * ```
+ * 统一信封的好处：客户端只需一个拆包入口，
+ * 就能统一处理**丢包检测**（seq 连续性）与**到达延迟**（ts_ms）。
+ *
+ * 【为什么不用联合类型逐个列举】
+ * 之前这里写的是 `{ type: 'observation'; data: any }` 这种联合类型，
+ * 但**漏了信封上的 `seq` / `stream_id` / `ts_ms`**，
+ * 于是前端拿不到 seq —— 丢包检测无从做起。
+ * 改成带信封字段的单一类型。
+ */
+export interface ServerMessage {
+  type: string
+  /** 流标识 —— 前端据此判断消息属于哪条流 */
+  stream_id: string
+  /** 流内递增序号 —— 前端据此检测丢包 */
+  seq: number
+  /** 服务端发出时刻（epoch 毫秒）—— 前端据此算到达延迟 */
+  ts_ms: number
+  /** 载荷 */
+  data: any
+}
 
 /** 客户端 → 服务端消息 */
 export type ClientMessage =
@@ -233,6 +253,16 @@ export class RealtimeClient {
   private retry = 0
   private closed = false
   private timer: number | null = null
+  /**
+   * 最近一次握手耗时（毫秒）。
+   *
+   * 【为什么要单独测】
+   * 「消息到达耗时」里包含了握手时间，两者混在一起就分不清
+   * 慢在「建连」还是慢在「传输」。
+   * 验收要求「单独记录握手耗时、消息到达耗时」——
+   * 所以这里从 `connect()` 发起计时到 `onopen` 触发为止。
+   */
+  handshakeMs = 0
 
   constructor(
     private readonly onMessage: (msg: ServerMessage) => void,
@@ -246,6 +276,7 @@ export class RealtimeClient {
     const url = `${host}/stream?dataset=${encodeURIComponent(dataset)}&t=${timeMs}`
 
     this.onStatus?.('connecting')
+    const t0 = performance.now()
     try {
       this.ws = new WebSocket(url)
     } catch (e: any) {
@@ -255,6 +286,7 @@ export class RealtimeClient {
 
     this.ws.onopen = () => {
       this.retry = 0
+      this.handshakeMs = Math.round((performance.now() - t0) * 100) / 100
       this.onStatus?.('live')
     }
     this.ws.onmessage = (ev) => {

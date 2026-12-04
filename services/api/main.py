@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -26,6 +27,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from .adapters.bundle_builder import build_bundle
 from .config import registry
 from .routers import snapshot, system
+from .stream import stream_manager
+from .stream.router import router as stream_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -83,8 +86,57 @@ async def lifespan(app: FastAPI):
         daemon=True,
     ).start()
 
+    # ---------------------------------------------------------------------
+    # 流式回放（M5/M8）
+    # ---------------------------------------------------------------------
+    #
+    # 【为什么流式回放要等预热完成再启动】
+    # 回放源的建立需要 `build_bundle()` 的产物。
+    # 若两者并发，冷路径的 1.5 s 组装会做两遍（浪费），且
+    # 可能让流式线程拿到**半成品**。
+    # 所以这里等预热线程结束再准备流式源。
+    #
+    # 【为什么 bind_loop 必须在这里做】
+    # 发布器要把消息投递到 `asyncio.Queue`，
+    # 而 Queue 只能在 event loop 线程里操作。
+    # `bind_loop` 在启动时绑一次，之后观测线程（普通线程）
+    # 就能通过 `call_soon_threadsafe` 跨线程投递。
+    import asyncio
+
+    stream_manager.bind_loop(asyncio.get_running_loop())
+
+    if default:
+        threading.Thread(
+            target=_start_stream,
+            args=(default,),
+            name="stream-bootstrap",
+            daemon=True,
+        ).start()
+
     yield
     logger.info("服务已关闭")
+
+
+def _start_stream(dataset: str) -> None:
+    """准备回放源并启动流式回放（后台线程）。"""
+    import asyncio
+
+    from .stream import stream_manager
+
+    loop = stream_manager._loop
+    speedup = float(os.environ.get("WATER_STREAM_SPEEDUP", "10"))
+
+    async def _prepare() -> None:
+        try:
+            await stream_manager.prepare_source(dataset, speedup=speedup)
+            stream_manager.start(dataset, speedup=speedup)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("流式回放启动失败（不影响 REST 功能）：%s", exc)
+
+    if loop is None or not loop.is_running():
+        logger.warning("event loop 未就绪，流式回放未启动")
+        return
+    asyncio.run_coroutine_threadsafe(_prepare(), loop)
 
 
 def _warmup(dataset: Optional[str]) -> None:
@@ -165,6 +217,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 # ---------------------------------------------------------------------------
 app.include_router(system.router, prefix="/api")
 app.include_router(snapshot.router, prefix="/api")
+app.include_router(stream_router, prefix="/api")
 
 
 @app.get("/", include_in_schema=False)

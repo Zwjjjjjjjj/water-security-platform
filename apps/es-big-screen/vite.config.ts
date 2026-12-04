@@ -73,6 +73,14 @@ export default defineConfig(({ mode }) => {
         '/api': {
           target: process.env.API_TARGET || 'http://127.0.0.1:8000',
           changeOrigin: true,
+          /**
+           * 【WebSocket 必须开】
+           * Vite 的 http-proxy 默认**不代理 WebSocket 升级**。
+           * 少了这一行，HTTP 请求正常，但 WS 握手会静默失败 ——
+           * 现象是「前端连上了但收不到任何消息」，
+           * 很容易误判成后端没推数据。
+           */
+          ws: true,
         },
       },
     },

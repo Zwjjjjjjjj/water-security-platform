@@ -9,6 +9,12 @@ import {
 } from '@/water-security/integration/api-client'
 import { adaptBundle } from '@/water-security/integration/store-adapter'
 import {
+  connectStream,
+  disconnectStream,
+  setResyncHandler,
+  streamState,
+} from '@/water-security/integration/stream-client'
+import {
   DATASET_DURATION_MS,
   dataMsToEpoch,
   formatAbsolute,
@@ -147,6 +153,31 @@ async function ensureData(assetBase: string): Promise<any> {
   return loading
 }
 
+/**
+ * 重新拉取当前状态 —— 丢包或 WS 重连后调用。
+ *
+ * 【为什么要重建整个 dataRef 而不是只补观测】
+ * 丢包意味着「我们不知道中间漏了什么」。
+ * 只补观测 → 漏掉的可能是告警、可能是目标状态，光靠观测补不回来。
+ * 而 bundle 是一次性快照，包含全部当前状态，
+ * 所以**整体重拉**是唯一能保证一致的做法。
+ *
+ * 代价是一次 4.3 MB 的传输（gzip 后约 600 KB）。
+ * 丢包是**异常情况**，不是常态，所以这个代价可以接受。
+ */
+async function resyncState(): Promise<void> {
+  if (!USE_API) return
+  const health = await fetchHealth()
+  if (!health.default_dataset) {
+    throw new Error(`${API_UNAVAILABLE_MSG}：后端未发现任何可用数据集`)
+  }
+  const bundle = await fetchSnapshot(health.default_dataset, 0)
+  setTimeBase(bundle.meta?.time_base_epoch_s)
+  const d = adaptBundle(bundle)
+  cached = d
+  dataRef.value = d
+}
+
 export function useWaterDemo() {
   const store = useWaterStore()
   const assetBase = `${import.meta.env.BASE_URL}water-security`.replace(/\/\//g, '/')
@@ -249,6 +280,26 @@ export function useWaterDemo() {
       anchorEpochMs = Date.now()
       anchorDataMs = 0
       store.playing = true
+
+      /**
+       * 建立流式回放连接（M8）。
+       *
+       * 【为什么放在数据加载成功之后】
+       * WS 推来的观测是对**当前状态**的增量描述。
+       * 若在 bundle 还没到位时就连上，观测会先于基础数据到达，
+       * 前端得处理「有增量、没有底图」的中间态 —— 多余的复杂度。
+       * 先有底图，再接增量，顺序上更干净。
+       *
+       * 【为什么离线模式不连】
+       * `VITE_USE_API=0` 时后端不存在，连了只会一直重连刷错误。
+       */
+      if (USE_API) {
+        setResyncHandler(resyncState)
+        const health = await fetchHealth()
+        if (health.default_dataset) {
+          connectStream(health.default_dataset)
+        }
+      }
     } catch (e: any) {
       error.value = e?.message || String(e)
     }
@@ -258,6 +309,9 @@ export function useWaterDemo() {
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer)
       heartbeatTimer = 0
+    }
+    if (USE_API) {
+      disconnectStream()
     }
   })
 
@@ -330,5 +384,13 @@ export function useWaterDemo() {
     shortText,
     offsetText,
     resyncAnchor,
+    /**
+     * 流式回放状态 —— 供界面显示「实时回放」徽标与延迟指标。
+     *
+     * 【为什么直接透传 reactive 对象而不是包一层 computed】
+     * 它本身就是 reactive，透传后模板里直接 `streamState.status` 就能响应。
+     * 再包一层反而多一次无谓的解包。
+     */
+    streamState,
   }
 }

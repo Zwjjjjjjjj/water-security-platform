@@ -15,6 +15,7 @@ from fastapi import APIRouter, HTTPException
 
 from ..cache import cache
 from ..config import registry
+from ..stream import stream_manager
 
 router = APIRouter(tags=["system"])
 
@@ -55,9 +56,11 @@ async def health() -> Dict[str, Any]:
             "sonar_pipeline": False,
         },
         "cache": cache.stats(),
+        "stream": stream_manager.current_state(),
         "notes": [
             "阶段一：仅水面域接后端算法",
             "水下域暂用前端合成数据（界面标注「水下为仿真演示数据」）",
+            "流式回放已启用（M5/M8）：实时回放模式，后端权威时钟",
         ],
     }
 
