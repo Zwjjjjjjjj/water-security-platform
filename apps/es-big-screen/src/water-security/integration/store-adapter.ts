@@ -37,6 +37,7 @@ import type {
   Sample,
   Device,
   Event,
+  TargetRecognition,
 } from './api-types'
 
 // ---------------------------------------------------------------------------
@@ -81,6 +82,24 @@ export interface AdaptedData {
    * 直接用后端的三态与候选对。
    */
   assoc_backend?: any
+  /**
+   * 后端目标识别结论（原样透传）。
+   *
+   * 【为什么要单独一段，而不是散在各目标里】
+   * 识别结论有**自己的生命周期**：
+   *   · `target_id` 恒定（身份）
+   *   · `category` 会随观测更新（判定）
+   *   · `category_history` 记录更新轨迹
+   * 把它聚成一段，前端就能「一次拿到全部结论」，
+   * 而不必去猜哪个目标的类别是最新的。
+   */
+  recognition?: {
+    schema_version?: string
+    has_data?: boolean
+    items: TargetRecognition[]
+    counts?: Record<string, number>
+    note?: string
+  }
   /** 数据来源标记 —— 前端可据此显示「算法服务」徽标 */
   data_source?: 'api' | 'static'
   /** 后端元信息 */
@@ -166,12 +185,60 @@ export function adaptBundle(bundle: ScenarioBundle): AdaptedData {
     return out as Device
   })
 
+  /* ---------------- 目标识别结论（M6）---------------- */
+  //
+  // 【原则：原样透传，不在前端加工】
+  // 识别结论由后端 `adapters/recognition.py` 派生，
+  // 前端**只读**—— 不汇总 detections、不重算类别、不猜置信度。
+  //
+  // 【为什么 target_id 不做映射】
+  // 后端的 `recognition.items[].target_id` 就是 `targets[].global_track_id`，
+  // 两者已经对齐。适配层若再「转换」一次，
+  // 就多了一个可能不一致的地方 —— 而 M6 的核心约定正是
+  // 「类别更新时 target_id 不变」，这个约定必须只有一处真值。
+  //
+  // 【为什么放在目标之前处理】
+  // 识别结论要用来给目标填「识别类别」——
+  // 顺序反了就得回头改一遍目标数组。
+  const recognitionItems: TargetRecognition[] = (bundle.recognition?.items ?? []).map(
+    (r): TargetRecognition => ({
+      target_id: r.target_id,
+      domain: r.domain,
+      name: r.name ?? null,
+      category: r.category ?? '未知',
+      category_source: r.category_source ?? 'none',
+      recognition_state: r.recognition_state ?? 'unknown',
+      confidence: r.confidence ?? null,
+      detection_count: r.detection_count ?? 0,
+      first_seen_ms: r.first_seen_ms ?? null,
+      last_seen_ms: r.last_seen_ms ?? null,
+      category_history: (r.category_history ?? []).map((h) => ({
+        category: h.category,
+        first_seen_ms: h.first_seen_ms ?? 0,
+        observations: h.observations ?? 0,
+      })),
+    }),
+  )
+
+  /** target_id → 识别结论（查表用） */
+  const recogByTarget = new Map<string, TargetRecognition>()
+  for (const r of recognitionItems) recogByTarget.set(r.target_id, r)
+
   /* ---------------- 目标 ---------------- */
   const targets: any[] = (bundle.targets || []).map((t: Target) => {
+    /* 识别结论（若后端给了） */
+    const recog = recogByTarget.get(t.global_track_id)
     const out: any = {
       global_track_id: t.global_track_id,
       name: t.name ?? null,
-      target_type: t.target_type ?? null,
+      /* 【M6：类别以识别结论为准】
+       *
+       * 后端识别的 `category` 已综合了「注册表声明」与「检测汇总」，
+       * 是权威结论。前端直接用它，不再各自判一次。
+       *
+       * 没有识别结论时（后端未提供该段）才退回注册表的 `target_type`。
+       */
+      target_type: recog?.category ?? t.target_type ?? null,
       domain: t.domain || 'surface',
       sources: t.sources ?? [],
       /* 旧结构字段名是 `association_status` */
@@ -187,6 +254,17 @@ export function adaptBundle(bundle: ScenarioBundle): AdaptedData {
       mmsi: t.mmsi ?? null,
     }
     if (t.note) out.note = t.note
+    /* 【M6：把识别结论挂到目标上】
+     *
+     * 目标详情面板要显示「识别类别 / 状态 / 置信度 / 类别历史」，
+     * 直接读 `out.recognition` 即可，不必再回查 `data.recognition`。
+     *
+     * 注意：**这里挂的是结论的引用，不是复制** ——
+     * 复制会制造第二份真值，两份可能不一致。
+     */
+    if (recog) {
+      out.recognition = recog
+    }
     return out
   })
 
@@ -291,6 +369,14 @@ export function adaptBundle(bundle: ScenarioBundle): AdaptedData {
     },
     /* 后端关联结果 —— 前端不再自算 */
     assoc_backend: bundle.association,
+    /* 后端识别结论 —— 前端不再自行汇总 detections */
+    recognition: {
+      schema_version: bundle.recognition?.schema_version ?? '1.0',
+      has_data: bundle.recognition?.has_data ?? false,
+      items: recognitionItems,
+      counts: bundle.recognition?.counts ?? {},
+      note: bundle.recognition?.note,
+    },
     data_source: 'api',
     meta,
   }

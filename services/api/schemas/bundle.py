@@ -404,6 +404,62 @@ class SonarFrame(BaseModel):
     detections: List[Detection] = Field(default_factory=list)
 
 
+class RecognitionCategoryHistory(BaseModel):
+    """某一类别在何时首次被观察到、出现了多少次。"""
+
+    model_config = {"extra": "forbid"}
+
+    category: str
+    first_seen_ms: int = Field(ge=0)
+    observations: int = Field(ge=0)
+
+
+class TargetRecognition(BaseModel):
+    """单个目标的识别结论。
+
+    【target_id 恒定】
+    这是本契约的核心约定：类别从「未知」更新为具体值时，
+    `target_id` **不变**。
+    识别只决定「它是什么类别」，不决定「它是谁」。
+    """
+
+    model_config = {"extra": "forbid"}
+
+    #: 稳定目标标识 —— 恒定，不随类别更新而改变
+    target_id: str
+    domain: Optional[Literal["surface", "underwater"]] = None
+    name: Optional[str] = None
+    #: 当前类别，未知时为「未知」
+    category: str
+    #: 类别来源：注册表声明 / 检测汇总 / 无
+    category_source: Optional[Literal["registry", "detection", "none"]] = None
+    #: 识别状态：已识别 / 未知 / 存疑
+    recognition_state: Literal["identified", "unknown", "ambiguous"]
+    #: 置信度 —— 检测来源为一致性占比，注册表声明为 1.0
+    confidence: Optional[float] = Field(default=None, ge=0, le=1)
+    detection_count: int = Field(default=0, ge=0)
+    first_seen_ms: Optional[int] = Field(default=None, ge=0)
+    last_seen_ms: Optional[int] = Field(default=None, ge=0)
+    #: 类别更新历史
+    category_history: List[RecognitionCategoryHistory] = Field(default_factory=list)
+
+
+class Recognition(BaseModel):
+    """目标识别结论段。
+
+    与 `association` 同为「后端权威结论」——
+    前端不得自行汇总 `sonar_frames[].detections`。
+    """
+
+    model_config = {"extra": "forbid"}
+
+    schema_version: Optional[str] = None
+    has_data: bool = False
+    items: List[TargetRecognition] = Field(default_factory=list)
+    counts: Dict[str, int] = Field(default_factory=dict)
+    note: Optional[str] = None
+
+
 class TimelineKeyframe(BaseModel):
     """脚本化演示关键帧（选择目标 / 切换页面 / 触发事件）。"""
 
@@ -450,7 +506,9 @@ class ScenarioBundle(BaseModel):
     events: List[Event] = Field(default_factory=list)
     quality: Optional[Quality] = None
     sonar_frame: Optional[SonarFrame] = None
-    #: 声纳图像帧序列（目标识别模块输入）
+    #: 声纳图像帧序列（目标识别模块的原始输入）
     sonar_frames: List[SonarFrame] = Field(default_factory=list)
+    #: 目标识别结论（后端统一输出）
+    recognition: Optional[Recognition] = None
     #: 演示脚本时间轴
     timeline: Optional[Timeline] = None

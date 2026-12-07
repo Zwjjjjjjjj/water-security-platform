@@ -7,7 +7,32 @@
           <table class="details-table"><tbody>
             <tr><td>统一编号</td><td class="strong">{{ current.global_track_id }}</td></tr>
             <tr><td>MMSI</td><td>{{ current.mmsi || '—' }}</td></tr>
-            <tr><td>目标类型</td><td>船舶 · {{ current.association_status === 'confirmed' ? '雷达/AIS 已关联' : '雷达单源' }}</td></tr>
+            <tr><td>目标类型</td><td>{{ current.target_type || '未知' }} · {{ current.association_status === 'confirmed' ? '雷达/AIS 已关联' : '雷达单源' }}</td></tr>
+            <!--
+              【M6：识别结论】
+              类别、状态、置信度全部读后端结论（`current.recognition`），
+              前端不自行汇总 detections —— 否则又会出现两套口径。
+              没有后端结论时不显示这一行（离线降级）。
+            -->
+            <tr v-if="current.recognition"><td>识别结论</td><td>
+              <span :class="'recog-state is-' + current.recognition.recognition_state">{{ recogStateLabel(current.recognition.recognition_state) }}</span>
+              <template v-if="current.recognition.confidence != null">
+                · 置信度 {{ (current.recognition.confidence * 100).toFixed(1) }}%
+              </template>
+              <template v-if="current.recognition.category_source">
+                · {{ recogSourceLabel(current.recognition.category_source) }}
+              </template>
+            </td></tr>
+            <!-- 类别更新历史：证明「类别变了但 target_id 没变」 -->
+            <tr v-if="current.recognition && current.recognition.category_history && current.recognition.category_history.length > 1">
+              <td>类别历史</td>
+              <td>
+                <span v-for="(h, i) in current.recognition.category_history" :key="i" class="recog-hist">
+                  {{ h.category }}<em v-if="i < current.recognition.category_history.length - 1"> → </em>
+                </span>
+                <em class="recog-note">（编号不变）</em>
+              </td>
+            </tr>
             <tr><td>数据来源</td><td>{{ sourceLabel(current) }}</td></tr>
             <tr><td>经纬度</td><td>{{ fmtLatLon(current) }}</td></tr>
             <tr><td>站心坐标</td><td>东 {{ current.east_m?.toFixed(1) }}米 / 北 {{ current.north_m?.toFixed(1) }}米</td></tr>
@@ -166,6 +191,36 @@ const lastEvents = computed(() => (snapshot.value?.events || []).slice(-2).rever
  * 再包一层反而多一次无谓的解包，还容易让人误以为要在这里做筛选。
  */
 const alerts = alertList
+
+/**
+ * 识别状态的中文标签。
+ *
+ * 【为什么状态要说人话】
+ * 界面给的是值班人员看，不是给开发者看。
+ * `identified` / `unknown` / `ambiguous` 直接摆出来没有信息量。
+ */
+const RECOG_STATE_LABEL: Record<string, string> = {
+  identified: '已识别',
+  unknown: '未知',
+  ambiguous: '存疑',
+}
+
+function recogStateLabel(state?: string) {
+  if (!state) return '—'
+  return RECOG_STATE_LABEL[state] ?? state
+}
+
+/** 类别来源的中文标签 */
+const RECOG_SOURCE_LABEL: Record<string, string> = {
+  registry: '注册表',
+  detection: '检测汇总',
+  none: '—',
+}
+
+function recogSourceLabel(source?: string) {
+  if (!source) return '—'
+  return RECOG_SOURCE_LABEL[source] ?? source
+}
 
 /**
  * 确认告警。

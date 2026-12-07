@@ -27,8 +27,10 @@ export interface ScenarioBundle {
   events: Event[]
   quality?: Quality
   sonar_frame?: SonarFrame
-  /** 声纳图像帧序列（目标识别模块输入）。当前仅水下演示数据提供。 */
+  /** 声纳图像帧序列（目标识别模块的原始输入）。当前仅水下演示数据提供。 */
   sonar_frames?: SonarFrame[]
+  /** 目标识别结论（后端统一输出，前端不再自行汇总 detections） */
+  recognition?: Recognition
   timeline?: Timeline
 }
 
@@ -219,6 +221,49 @@ export interface SonarFrame {
   data_mode?: string
   is_real_sonar?: boolean
   detections?: Record<string, any>[]
+}
+
+// ---------------------------------------------------------------------------
+// 目标识别（M6）
+// ---------------------------------------------------------------------------
+
+/** 类别更新历史的一条 */
+export interface RecognitionCategoryHistory {
+  category: string
+  first_seen_ms: number
+  observations: number
+}
+
+/**
+ * 单个目标的识别结论。
+ *
+ * 【target_id 恒定】
+ * 类别从「未知」更新为具体值时，`target_id` **不变**。
+ * 识别只决定「它是什么类别」，不决定「它是谁」。
+ * 告警用 `(rule_id, target_id)` 关联目标 —— 正因为它恒定，
+ * 告警不会因为类别更新而跟丢目标。
+ */
+export interface TargetRecognition {
+  target_id: string
+  domain?: 'surface' | 'underwater'
+  name?: string | null
+  category: string
+  category_source?: 'registry' | 'detection' | 'none'
+  recognition_state: 'identified' | 'unknown' | 'ambiguous'
+  confidence?: number | null
+  detection_count?: number
+  first_seen_ms?: number | null
+  last_seen_ms?: number | null
+  category_history?: RecognitionCategoryHistory[]
+}
+
+/** 目标识别结论段 —— 后端权威结论 */
+export interface Recognition {
+  schema_version?: string
+  has_data?: boolean
+  items?: TargetRecognition[]
+  counts?: Record<string, number>
+  note?: string
 }
 
 export interface SourceTrack {

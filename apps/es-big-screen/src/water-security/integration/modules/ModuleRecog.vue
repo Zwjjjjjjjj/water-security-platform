@@ -63,7 +63,9 @@ const boxes = computed(() => {
   })
 })
 
-/** 帧时间轴（底部小条） */
+/**
+ * 帧时间轴（底部小条）
+ */
 /**
  * 帧时间轴（近期帧条带）。
  *
@@ -116,6 +118,90 @@ function fmtTime(ms: number) {
   const s = Math.floor(ms / 1000)
   return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
 }
+
+/* ================================================================== *
+ * 后端识别结论（M6）
+ * ================================================================== */
+
+/**
+ * 识别结果表格的数据源。
+ *
+ * 【API 模式：读后端结论】
+ * 后端 `adapters/recognition.py` 已经把「这个目标是什么类别」算好了。
+ * 表格直接读它 —— 前端**不**从 detections 的 label 反推类别。
+ *
+ * 【离线模式：退回帧内检测框】
+ * 没有后端结论时，只能显示当前帧的原始检测框
+ * （此时「候选类别」列显示原始 label，因为没有结论可用）。
+ *
+ * 【为什么合并成一个列表】
+ * 两者是**不同的东西**，不是一个列表的两种来源：
+ *   · 后端结论 = 目标级判定（谁，是什么类别）
+ *   · 帧内检测 = 证据（这一帧看到了什么框）
+ * 但界面上要放在同一张表里对比着看，
+ * 所以按 target_id 合并 —— 同一个 target_id 出一行。
+ */
+interface RecogRow {
+  targetId: string
+  /** 类别（后端结论优先） */
+  category: string
+  /** 置信度（后端结论优先，否则取检测框自带值） */
+  confidence: number | null
+  /** 识别状态（后端结论才有） */
+  state: string | null
+  /** 类别来源 */
+  source: string | null
+  /** 该目标当前帧是否有检测框 */
+  hasBox: boolean
+}
+
+const STATE_LABEL: Record<string, string> = {
+  identified: '已识别',
+  unknown: '未知',
+  ambiguous: '存疑',
+}
+
+const SOURCE_LABEL: Record<string, string> = {
+  registry: '注册表',
+  detection: '检测汇总',
+  none: '—',
+}
+
+const recogRows = computed<RecogRow[]>(() => {
+  const backend = props.mod.recognition
+  const dets = props.mod.results ?? []
+
+  if (backend && backend.items.length) {
+    /* --- API 模式：以后端结论为准 --- */
+    const detByTarget = new Map<string, (typeof dets)[number]>()
+    for (const d of dets) detByTarget.set(d.targetId, d)
+
+    return backend.items.map((it: any) => {
+      const det = detByTarget.get(it.target_id)
+      return {
+        targetId: it.target_id,
+        category: it.category ?? '未知',
+        confidence: it.confidence ?? null,
+        state: it.recognition_state ?? null,
+        source: it.category_source ?? null,
+        hasBox: !!det,
+      }
+    })
+  }
+
+  /* --- 离线降级：显示帧内检测框 --- */
+  return dets.map((d) => ({
+    targetId: d.targetId,
+    category: d.label,
+    confidence: d.confidence ?? null,
+    state: null,
+    source: null,
+    hasBox: true,
+  }))
+})
+
+/** 后端结论汇总（底部 KPI 用） */
+const recogCounts = computed(() => props.mod.recognition?.counts ?? null)
 </script>
 
 <template>
@@ -220,24 +306,36 @@ function fmtTime(ms: number) {
             <thead>
               <tr>
                 <th>目标编号</th>
-                <th>候选类别</th>
+                <th>识别类别</th>
                 <th>置信度</th>
-                <th>数据来源</th>
+                <th>状态 / 来源</th>
               </tr>
             </thead>
             <tbody>
               <tr
-                v-for="r in mod.results"
+                v-for="r in recogRows"
                 :key="r.targetId"
                 :class="{ 'is-on': selectedTargetId === r.targetId }"
                 @click="emit('select-target', r.targetId)"
               >
                 <td class="k">{{ r.targetId }}</td>
-                <td>{{ r.label }}</td>
+                <td>
+                  {{ r.category }}
+                  <!--
+                    证据标记：这个目标在当前帧**没有**检测框。
+                    说明后端结论是历史累积的（该目标此刻已不在画面里），
+                    不是「当前看到了但没识别出」。
+                  -->
+                  <em v-if="!r.hasBox" class="ws-evi" title="当前帧无检测框，结论来自历史观测">历史</em>
+                </td>
                 <td class="num">{{ r.confidence == null ? '—' : (r.confidence * 100).toFixed(1) + '%' }}</td>
-                <td class="src">{{ mod.current?.sourceLabel ?? '实测回放' }}</td>
+                <td class="src">
+                  <span v-if="r.state" class="ws-st" :class="'is-' + r.state">{{ STATE_LABEL[r.state] ?? r.state }}</span>
+                  <span v-if="r.source"> {{ SOURCE_LABEL[r.source] ?? r.source }}</span>
+                  <span v-if="!r.state && !r.source">{{ mod.current?.sourceLabel ?? '实测回放' }}</span>
+                </td>
               </tr>
-              <tr v-if="!mod.results.length">
+              <tr v-if="!recogRows.length">
                 <td colspan="4" class="ws-none">当前帧暂无识别结果</td>
               </tr>
             </tbody>
@@ -271,6 +369,19 @@ function fmtTime(ms: number) {
             </div>
             <div class="ws-rm">
               <span>有效帧</span><b>{{ mod.framesWithDetection }}/{{ mod.totalFrames }}</b>
+            </div>
+            <!--
+              后端识别结论的统计（仅 API 模式）。
+              「已识别 / 未知 / 存疑」三个数直接来自后端结论段，
+              前端不自行统计 —— 否则两套口径又会不一致。
+            -->
+            <div v-if="recogCounts" class="ws-rm">
+              <span>识别结论</span>
+              <b>
+                已识别 {{ recogCounts.identified ?? 0 }}
+                · 未知 {{ recogCounts.unknown ?? 0 }}
+                · 存疑 {{ recogCounts.ambiguous ?? 0 }}
+              </b>
             </div>
           </div>
         </div>
@@ -457,6 +568,36 @@ function fmtTime(ms: number) {
 .ws-res tbody tr.is-on td.k { background: linear-gradient(135deg, #ffb547, #e09a2c); }
 .ws-res td.num { color: #e1f7ff; }
 .ws-res td.src { color: #7fa8bd; }
+
+/**
+ * 「历史」标记 —— 该目标当前帧没有检测框。
+ *
+ * 【为什么要区分】
+ * 「当前看到了但没识别出」和「根本没看到」是**两回事**：
+ * 前者是识别失败，后者是目标已经离开画面。
+ * 混在一起会让人以为算法一直在漏检。
+ */
+.ws-evi {
+  font-style: normal;
+  font-size: 12px;
+  color: #7fa8bd;
+  border: 1px solid rgba(143, 185, 204, 0.3);
+  border-radius: 3px;
+  padding: 0 3px;
+  margin-left: 4px;
+}
+
+/* 识别状态徽标 */
+.ws-st {
+  font-size: 13px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+}
+.ws-st.is-identified { color: #39d98a; border-color: rgba(57, 217, 138, 0.4); }
+.ws-st.is-unknown { color: #7fa8bd; border-color: rgba(143, 185, 204, 0.4); }
+/* 存疑用琥珀色 —— 不是错，但需要人看一眼 */
+.ws-st.is-ambiguous { color: #ffb547; border-color: rgba(255, 181, 71, 0.45); }
 .ws-none { color: #7fa8bd; text-align: center; padding: 14px !important; }
 
 /* 光电通道 */

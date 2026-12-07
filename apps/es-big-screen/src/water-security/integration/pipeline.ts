@@ -790,6 +790,22 @@ export interface AssocModule {
    */
   underwater: AssocDomainResult
   hasData: boolean
+  /**
+   * 这份关联结果是**哪条路径**算出来的。
+   *
+   * 【为什么要显式记录】
+   * M6 的核心要求是「前端能直接使用后端的关联与识别结果」。
+   * 但只要本地自算分支还在，**理论上**它可能被执行 ——
+   * 而那正是「两套算法」复发的入口。
+   *
+   * 记录来源后：
+   *   · 界面上能显示「关联：后端算法」/「关联：前端降级」；
+   *   · 验收脚本能断言 API 模式下**绝不会**出现 `local`。
+   *
+   * `'backend'` —— 后端结论（API 模式，应有且仅有这一种）
+   * `'local'`   —— 前端自算（离线降级，API 模式下不应出现）
+   */
+  source: 'backend' | 'local'
 }
 
 /** 单个关联域的计算结果 */
@@ -880,6 +896,72 @@ export function buildAssocModule(data: any, timeMs: number): AssocModule {
    * ------------------------------------------------------------------ */
   if (data?.assoc_backend) {
     return buildAssocModuleFromBackend(data, data.assoc_backend, deviceKind, deviceLabel, targetDomain)
+  }
+
+  /* ------------------------------------------------------------------
+   * 【M6：API 模式下绝不允许落到自算分支】
+   *
+   * 判据不是「有没有 assoc_backend」，而是「**是不是 API 模式**」。
+   *
+   * 【为什么要改成这样】
+   * 原来只看 `data.assoc_backend` 是否存在。
+   * 那样一来，只要后端响应里这个字段因为任何原因缺失
+   * （序列化裁剪、字段名变更、空 bundle、请求失败后的兜底对象），
+   * 前端就会**静默**切到自算分支 ——
+   * 界面照常渲染，只是关联结论变成了前端的简化公式。
+   *
+   * 那种情况极难发现：
+   *   · 页面不报错，接口 200；
+   *   · 三态数字还在，只是口径变了；
+   *   · 用户以为后端在算，其实算的是前端。
+   *
+   * 所以这里改成显式判断数据来源：
+   *   · `data.data_source === 'api'` → API 模式 → **必须**有后端结论；
+   *     没有就是异常，宁可返回空结果并标出来，也不能悄悄换成前端自算。
+   *   · 否则 → 离线降级，允许自算。
+   * ------------------------------------------------------------------ */
+  const isApiMode = data?.data_source === 'api'
+  if (isApiMode) {
+    // 【为什么不在这里抛异常】
+    // 抛异常会让整个大屏白屏 —— 后端某个字段缺失不该让界面全挂。
+    // 这里返回**明确的空结果 + source 标记**，
+    // 让界面显示「关联结果缺失」而不是假装有结论。
+    console.warn(
+      '[pipeline] API 模式但后端未提供 assoc_backend —— 已禁用前端自算关联，' +
+        '避免出现两套口径。请检查后端 bundle.association 是否存在。',
+    )
+    return {
+      tracks: [],
+      candidates: [],
+      counts: { confirmed: 0, pending: 0, unlinked: 0 },
+      confirmed: [],
+      pending: [],
+      unlinked: [],
+      surface: {
+        hasData: false,
+        tracks: [],
+        candidates: [],
+        confirmed: [],
+        pending: [],
+        unlinked: [],
+        counts: { confirmed: 0, pending: 0, unlinked: 0 },
+        kinds: [],
+        clusters: [],
+      },
+      underwater: {
+        hasData: false,
+        tracks: [],
+        candidates: [],
+        confirmed: [],
+        pending: [],
+        unlinked: [],
+        counts: { confirmed: 0, pending: 0, unlinked: 0 },
+        kinds: [],
+        clusters: [],
+      },
+      hasData: false,
+      source: 'backend',
+    }
   }
 
   /* 收集所有源航迹 */
@@ -1190,6 +1272,8 @@ export function buildAssocModule(data: any, timeMs: number): AssocModule {
     surface,
     underwater,
     hasData: srcTracks.length > 0,
+    /* 离线降级路径 —— API 模式下不应出现（见 AssocModule.source 说明） */
+    source: 'local',
   }
 }
 
@@ -1373,6 +1457,8 @@ function buildAssocModuleFromBackend(
     surface,
     underwater,
     hasData: candidates.length > 0 || targets.length > 0,
+    /* ★ 后端权威路径 —— API 模式下唯一应当出现的取值 */
+    source: 'backend',
   }
 }
 
@@ -1435,25 +1521,66 @@ export interface RecogModule {
     rangeM: number
     angleDeg: number
   } | null
+  /**
+   * 后端目标识别结论（M6）。
+   *
+   * 【为什么要有这一段】
+   * 识别**判定**属于算法，必须在后端做。
+   * 前端若自己汇总 `detections` 的 label 得到类别，
+   * 就又出现了「两套算法」，而且两套可能给出不同答案。
+   *
+   * 【target_id 恒定】
+   * `items[].target_id` 恒定不变 ——
+   * 类别从「未知」更新为具体值时，只有 `category` 变。
+   */
+  recognition: {
+    items: any[]
+    counts: Record<string, number>
+    /** 按 target_id 索引的快速查表 */
+    byTarget: Record<string, any>
+  } | null
   hasData: boolean
 }
 
 /**
  * 计算「目标识别」模块输出。
  *
- * 【数据来源】
- * `sonar_frames.json` 提供：
- *   · 帧图片 URL（`assets/sonar/frames/s01_xxx.png`）
- *   · 每帧的检测框 `detections[]`（`bbox_xywh` + `label`）
- *   · `is_real_sonar` 标记是否为真实声纳数据
+ * 【数据来源 —— M6 之后有两条路】
+ *
+ * **路径 A（API 模式，后端权威）**
+ * `data.recognition` 是后端 `adapters/recognition.py` 派生的结论段。
+ * 类别、置信度、识别状态**全部**读它 ——
+ * 前端不汇总 detections、不重算类别。
+ * 帧序列（图片、检测框）仍读 `sonar_frames`，因为那是**原始输入**，
+ * 用来画框、显示图像，不参与判定。
+ *
+ * **路径 B（离线模式，`VITE_USE_API=0`）**
+ * 没有后端结论，只能退回从 detections 汇总 label。
+ * 这条路**只用于离线降级**，绝不在 API 模式下执行。
  *
  * 【置信度】
- * 原始数据里**没有**置信度字段（只有 `label`），
- * 因此置信度一律显示「—」，
+ * 原始数据里没有置信度字段（只有 `label`），
+ * 因此离线路径的置信度一律显示「—」，
  * 绝不从别处伪造一个数字出来。
+ * API 路径的置信度来自后端结论，是真实计算值。
  */
 export function buildRecognitionModule(data: any, timeMs: number): RecogModule {
   const frames = data?.sonar_frames?.frames ?? []
+
+  /* ---------------- 后端识别结论（API 模式）---------------- */
+  const recogBackend = data?.recognition
+  const backendItems: any[] = recogBackend?.items ?? []
+  const recognition = backendItems.length
+    ? {
+        items: backendItems,
+        counts: recogBackend?.counts ?? {},
+        byTarget: backendItems.reduce<Record<string, any>>((acc, r: any) => {
+          acc[r.target_id] = r
+          return acc
+        }, {}),
+      }
+    : null
+
   if (!frames.length) {
     return {
       current: null,
@@ -1465,6 +1592,7 @@ export function buildRecognitionModule(data: any, timeMs: number): RecogModule {
       classes: [],
       model: null,
       eo: null,
+      recognition,
       hasData: false,
     }
   }
@@ -1501,8 +1629,29 @@ export function buildRecognitionModule(data: any, timeMs: number): RecogModule {
   const classes: string[] = []
   for (const r of all) {
     for (const d of r.detections) {
+      /* 类别从 label 尾部取（`"U001 · 模拟目标"` → 类别）
+       *
+       * 【API 模式下这段不再用于「判定类别」】
+       * 类别判定已由后端结论给出（`recognition.items[].category`）。
+       * 这里汇总出的 `classes` 只作为**离线降级**与
+       * 「原始标签集合」的展示参考。
+       */
       const c = d.label.replace(/\s*·.*$/, '').trim()
       if (c && !classes.includes(c)) classes.push(c)
+    }
+  }
+
+  /* 后端结论里的类别（API 模式）—— 与上面的离线汇总合并去重。
+   *
+   * 【为什么要合并】
+   * `classes` 是「界面上出现过的类别列表」。
+   * 后端结论里有类别、但该类别的检测框不在当前帧里的目标，
+   * 也应当出现在这个列表里 —— 否则目标列表会漏掉它们。
+   */
+  if (recognition) {
+    for (const it of recognition.items) {
+      const c = it.category
+      if (c && c !== '未知' && !classes.includes(c)) classes.push(c)
     }
   }
 
@@ -1532,6 +1681,7 @@ export function buildRecognitionModule(data: any, timeMs: number): RecogModule {
         angleDeg: cam.coverage?.angle_deg ?? 0,
       }
     })(),
+    recognition,
     hasData: true,
   }
 }

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,6 +37,7 @@ from .bias import get_calibration, rotate_enu
 from .pair_dt import compute_pair_dts
 from .coordinates import enu_to_uv
 from .id_map import IdMap, build_id_map, build_primary_ownership
+from .recognition import build_recognition
 from .underwater_assoc import (
     load_config as load_underwater_assoc_config,
 )
@@ -43,6 +45,7 @@ from .underwater_assoc import (
     run_underwater_association,
 )
 
+logger = logging.getLogger("water-security.bundle_builder")
 # ---------------------------------------------------------------------------
 # 路径约定
 # ---------------------------------------------------------------------------
@@ -1407,6 +1410,24 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
             "note": timeline_raw.get("note"),
         }
 
+    # --- 目标识别结论（M6）---
+    #
+    # 【为什么放在这里】
+    # 需要 `targets`（拿 target_id 与注册表声明的类别）
+    # 和 `sonar_frames`（拿检测框标签）—— 两者都已就绪。
+    #
+    # 【为什么是「后端统一输出」】
+    # 识别判定若留在前端，就又成了「两套算法」。
+    # 前端只读结论，不自己汇总 detections。
+    recognition = build_recognition(targets, sonar_frames)
+    logger.info(
+        "识别结论：%d 个目标（已识别 %d / 未知 %d / 存疑 %d）",
+        recognition["counts"]["total"],
+        recognition["counts"]["identified"],
+        recognition["counts"]["unknown"],
+        recognition["counts"]["ambiguous"],
+    )
+
     return {
         "meta": {
             "dataset": paths.name,
@@ -1473,5 +1494,6 @@ def build_bundle(paths: DatasetPaths, time_ms: int = 45000) -> Dict[str, Any]:
         },
         "events": events,
         "sonar_frames": sonar_frames,
+        "recognition": recognition,
         "timeline": timeline,
     }

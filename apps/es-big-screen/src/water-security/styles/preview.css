@@ -148,6 +148,31 @@
 .details-table .strong{font-weight:700;color:#e6fbff;letter-spacing:.6px}
 
 /* ================================================================
+ * 目标识别结论（M6）
+ *
+ * 【为什么要有独立的样式】
+ * 识别状态与「关联状态」「数据可信度」是**三套不同的语义**：
+ *   · 关联状态 —— 这个目标和别的源配上了吗
+ *   · 数据可信度 —— 当前位置是实测还是预测
+ *   · 识别状态 —— 这是什么类别、判定有多确定
+ * 三者若都挤在同一种灰色文字里，就分不清了。
+ * 所以识别状态用**带边框的徽标**，一眼能区分。
+ * ================================================================ */
+.recog-state{
+  display:inline-block;padding:1px 7px;border-radius:3px;
+  font-size:13px;font-weight:600;border:1px solid currentColor;white-space:nowrap;
+}
+.recog-state.is-identified{color:#39d98a}
+.recog-state.is-unknown{color:#8fb9cc}
+/* 存疑用琥珀色 —— 不是错，但需要人看一眼 */
+.recog-state.is-ambiguous{color:#ffb547}
+
+/* 类别更新历史 */
+.recog-hist{font-size:13px;color:#cfeaf5}
+.recog-hist em{font-style:normal;color:#8fb9cc}
+.recog-note{font-style:normal;font-size:12px;color:#6d8798;margin-left:4px}
+
+/* ================================================================
  * 传感器状态面板
  *
  * 与地图上的传感器动效配套：

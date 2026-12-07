@@ -68,10 +68,14 @@
     },
     "sonar_frames": {
       "type": "array",
-      "description": "声纳图像帧序列（目标识别模块输入）。当前仅水下演示数据提供。",
+      "description": "声纳图像帧序列（目标识别模块的原始输入）。当前仅水下演示数据提供。",
       "items": {
         "$ref": "#/$defs/SonarFrame"
       }
+    },
+    "recognition": {
+      "$ref": "#/$defs/Recognition",
+      "description": "目标识别结论（后端统一输出，前端不再自行汇总 detections）"
     },
     "timeline": {
       "$ref": "#/$defs/Timeline"
@@ -1167,13 +1171,158 @@
         }
       }
     },
+    "RecognitionCategoryHistory": {
+      "type": "object",
+      "required": [
+        "category",
+        "first_seen_ms",
+        "observations"
+      ],
+      "additionalProperties": false,
+      "description": "某一类别在何时首次被观察到、出现了多少次。用于展示「类别更新历史」。",
+      "properties": {
+        "category": {
+          "type": "string",
+          "description": "类别名"
+        },
+        "first_seen_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "该类别首次被检出的数据集内时刻"
+        },
+        "observations": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "该类别累计出现次数"
+        }
+      }
+    },
+    "TargetRecognition": {
+      "type": "object",
+      "required": [
+        "target_id",
+        "category",
+        "recognition_state"
+      ],
+      "additionalProperties": false,
+      "description": "单个目标的识别结论。target_id 恒定 —— 类别更新不会改变它。",
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "description": "稳定目标标识（等于 targets[].global_track_id）。类别从「未知」更新为具体值时，此字段不变。"
+        },
+        "domain": {
+          "type": "string",
+          "enum": [
+            "surface",
+            "underwater"
+          ]
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "category": {
+          "type": "string",
+          "description": "当前类别。未知时为「未知」。"
+        },
+        "category_source": {
+          "type": "string",
+          "enum": [
+            "registry",
+            "detection",
+            "none"
+          ],
+          "description": "类别来源：registry=注册表人工登记；detection=检测框标签汇总；none=无信息"
+        },
+        "recognition_state": {
+          "type": "string",
+          "enum": [
+            "identified",
+            "unknown",
+            "ambiguous"
+          ],
+          "description": "识别状态：identified=已识别；unknown=未知；ambiguous=检测结果互相矛盾"
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "置信度。检测来源为一致性占比；注册表声明为 1.0。"
+        },
+        "detection_count": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "该目标累计被检出的次数"
+        },
+        "first_seen_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "首次被检出的数据集内时刻"
+        },
+        "last_seen_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "最近一次被检出的数据集内时刻"
+        },
+        "category_history": {
+          "type": "array",
+          "description": "类别更新历史（按首次出现时刻排序）",
+          "items": {
+            "$ref": "#/$defs/RecognitionCategoryHistory"
+          }
+        }
+      }
+    },
+    "Recognition": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "目标识别结论段。与 association 同为「后端权威结论」，前端不得自行汇总 detections。",
+      "properties": {
+        "schema_version": {
+          "type": "string"
+        },
+        "has_data": {
+          "type": "boolean"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TargetRecognition"
+          }
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "total": { "type": "integer", "minimum": 0 },
+            "identified": { "type": "integer", "minimum": 0 },
+            "unknown": { "type": "integer", "minimum": 0 },
+            "ambiguous": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
     "TimelineKeyframe": {
       "type": "object",
       "required": [
         "time_ms",
         "action"
-      ],
-      "additionalProperties": false,
+      ],      "additionalProperties": false,
       "description": "脚本化演示关键帧（选择目标 / 切换页面 / 触发事件）。",
       "properties": {
         "time_ms": {
