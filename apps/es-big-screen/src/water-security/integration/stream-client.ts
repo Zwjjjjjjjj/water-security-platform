@@ -173,8 +173,23 @@ export function handleStreamMessage(msg: ServerMessage): void {
     }
     case 'alert': {
       // M7：服务端判定出的新告警 —— 追加到列表
-      const rec = env.data as AlertRecord
+      const rec = env.data as AlertRecord & { superseded_alert_ids?: string[] }
       if (!rec || !rec.alert_id) break
+      // 【先移除被取代的旧告警】
+      // 回放每 30 秒一轮，每轮同一目标都会产生一条新告警。
+      // 服务端会把「这条新告警取代了哪些旧告警」一起推过来
+      // —— 客户端照单移除即可，不必自己猜该删哪条。
+      //
+      // 【为什么必须由服务端指定】
+      // 客户端若按 (rule_id, target_id) 自己猜该删哪条，
+      // 可能误删别处带来的、其实还有效的记录。
+      const supersededIds = rec.superseded_alert_ids
+      if (supersededIds && supersededIds.length > 0) {
+        const gone = new Set(supersededIds)
+        for (let i = alertList.length - 1; i >= 0; i -= 1) {
+          if (gone.has(alertList[i].alert_id)) alertList.splice(i, 1)
+        }
+      }
       // 去重 —— 同一 ID 只保留一条
       // （seq 缺口重同步时可能收到重复推送）
       const idx = alertList.findIndex((a) => a.alert_id === rec.alert_id)

@@ -182,8 +182,19 @@ class BackendInstance:
 # 告警观察
 # ---------------------------------------------------------------------------
 
-def fetch_alerts(base: str, dataset: str = "mtdsp_0305") -> List[Dict[str, Any]]:
-    res = http_get(base, f"/api/alerts?dataset={dataset}")
+def fetch_alerts(base: str, dataset: str = "mtdsp_0305",
+                 include_superseded: bool = False) -> List[Dict[str, Any]]:
+    """拉取告警列表。
+
+    【默认不含 superseded 的旧告警】
+    后端 `GET /api/alerts` 默认过滤掉「已被新一轮取代」的旧告警 ——
+    它们是历史快照，不是当前待办。
+    需要查历史时显式传 `include_superseded=True`。
+    """
+    url = f"/api/alerts?dataset={dataset}"
+    if include_superseded:
+        url += "&include_superseded=true"
+    res = http_get(base, url)
     return res.get("alerts") or []
 
 
@@ -295,8 +306,21 @@ def main() -> int:
 
         # 判定 2：新增的告警必须是「新一轮」（trigger_count 递增），
         # 而不是同一轮的重复记录
-        new_ids = {a["alert_id"] for a in after} - {a["alert_id"] for a in before}
-        if not new_ids:
+        #
+        # 【重要：必须限定在同一去重键内比较】
+        # 之前把「所有规则、所有目标」的新增告警混在一起比较 ——
+        # 结果 U001/U002 的**首次**告警（它们自己的第 1 轮，tc=1）
+        # 被拿来和 T002 的轮次号比，于是「1 > 1」判失败。
+        #
+        # 那不是重复告警，而是**别的目标第一次被检出**。
+        # 持续超阈不重复，只对 (speed_exceeded, T002) 这个键成立。
+        new_same_key = {
+            a["alert_id"] for a in after
+            if a["alert_id"] not in {b["alert_id"] for b in before}
+            and a["rule_id"] == "speed_exceeded"
+            and a["target_id"] == "T002"
+        }
+        if not new_same_key:
             ok("持续超阈期间未新增重复告警")
             results.append(("B 持续超阈不重复", True))
         else:
@@ -304,14 +328,27 @@ def main() -> int:
             rounds = [
                 a.get("trigger_count", 1)
                 for a in after
-                if a["alert_id"] in new_ids
+                if a["alert_id"] in new_same_key
             ]
             if all(r > max_round_before for r in rounds):
-                ok(f"新增 {len(new_ids)} 条均为新一轮（轮次 {rounds}），非重复")
+                ok(f"新增 {len(new_same_key)} 条均为新一轮（轮次 {rounds}），非重复")
                 results.append(("B 持续超阈不重复", True))
             else:
                 fail(f"出现重复告警：新增轮次 {rounds} 未超过 {max_round_before}")
                 results.append(("B 持续超阈不重复", False))
+
+        # 判定 3：同一去重键下，**当前有效**（未被取代）的告警只能有一条。
+        # 旧轮次的会被标记 superseded —— 那是设计行为，不是重复。
+        live_same_key = [
+            a for a in after
+            if a["rule_id"] == "speed_exceeded"
+            and a["target_id"] == "T002"
+            and not a.get("superseded")
+        ]
+        if len(live_same_key) <= 1:
+            ok(f"当前有效告警唯一（{len(live_same_key)} 条）")
+        else:
+            fail(f"当前有效告警不唯一：{len(live_same_key)} 条")
 
         cur = next((a for a in after if a["alert_id"] == first_id), None)
         if cur and cur.get("last_seen_ms", 0) > cur.get("first_trigger_ms", 0):
@@ -466,8 +503,17 @@ def main() -> int:
                 st, bd = http_post(
                     backend.base, f"/api/alerts/{target['alert_id']}/ack?acked=true"
                 )
-                if st == 404:
-                    ok("确认旧一轮告警返回 HTTP 404（已过期）")
+                # 【为什么期望 409 而不是 404】
+                # 404 = 「这条告警不存在」（客户端传错了 ID）
+                # 409 = 「这条告警存在，但已不是最新一轮」
+                # 旧一轮的告警**确实还在文件里** —— 只是过期了，
+                # 所以正确的语义是 409。
+                # （早先两者都返回 404，前端无法区分「传错了」
+                #   和「过期了」，只能给出笼统的错误提示。）
+                if st == 409:
+                    ok("确认旧一轮告警返回 HTTP 409（已过期）")
+                elif st == 404:
+                    fail("确认旧一轮告警应返回 409（过期），实际 404")
                 else:
                     fail(f"确认旧告警应被拒绝，实际 HTTP {st}")
 

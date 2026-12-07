@@ -178,6 +178,20 @@ export interface AlertRecord {
   acked: boolean
   acked_at_ms?: number
   trigger_count: number
+  /**
+   * 是否已被**新一轮**同类告警取代。
+   *
+   * 【为什么需要】
+   * 回放每 30 秒一轮，每轮同一目标都会产生一条新告警。
+   * 旧轮次的告警不删（保留「连续丢了几轮」的信息），
+   * 但要标记出来 —— 否则待办列表会被历史淹没。
+   *
+   * 后端 `GET /api/alerts` 默认已过滤掉这些记录；
+   * 这个字段用于前端在收到 WS 推送时同步移除本地旧记录。
+   */
+  superseded?: boolean
+  /** 被哪条告警取代（新版 alert_id） */
+  superseded_by?: string
 }
 
 export interface AlertsResponse {

@@ -87,6 +87,13 @@ class Observation:
     speed_mps: Optional[float] = None
     course_deg: Optional[float] = None
     source_track_id: Optional[str] = None
+    #: 关联域 —— surface / underwater
+    #:
+    #: 【为什么加这个字段】
+    #: 目标丢失的阈值要**按域**分级 ——
+    #: 水面观测间隔中位 2 s，水下 0.06 s，差了一个数量级。
+    #: 只有知道观测属于哪个域，才能取对阈值。
+    domain: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """转成 WS 消息体。

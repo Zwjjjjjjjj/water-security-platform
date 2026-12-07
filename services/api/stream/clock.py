@@ -143,14 +143,49 @@ class StreamClock:
         两者会越差越远 —— tick 报「12 秒」时，
         实际推来的观测可能已经是「120 秒」的数据。
         前端按 tick 校准就会把播放头拉到错误位置。
+
+        【为什么必须重设锚点，而不是只改 speed】
+        `started_at` 是**会话起点**。若不重设，
+        `time_ms = offset + (now - started_at) * speed`
+        里的 `(now - started_at)` 已经累积了「会话创建至今」的时间。
+
+        【这里踩过的坑 —— 一个真实 bug】
+        `StreamClock` 在服务启动时就创建了，
+        而 `set_speed()` 要等 **bundle 冷组装完成**才调用 ——
+        实测冷组装要 125 秒。
+        不重设锚点的话：
+            elapsed = (now - started_at) * 1000 * 10 = 125 秒 × 10 = 1250 秒
+            time_ms = 0 + 1250000 → 饱和到 duration_ms = 302000
+        于是时钟一上来就报「已播到 302 秒（终点）」，
+        而回放其实才刚开始 —— 播放头直接飞到了数据集末尾。
+
+        这个 bug 平时看不出来（前端只拿 tick 校准播放头，
+        校准到哪儿都「能播」），
+        是「目标丢失」规则第一次把它暴露出来：
+        时钟说「现在 302 秒」，而所有目标的最后观测是 0 秒
+        → 差值 302 秒 → **所有目标瞬间全部判定为丢失**。
+
+        所以这里**必须**重设锚点并把 offset 归零。
         """
         with self._lock:
             self._session.speed = float(speed)
-            # 立即重设锚点，让新速度立刻生效
-            # （否则要等下一次 reset 才生效）
-            self._session.advance()
-            self._session.offset_ms = self._session.time_ms
+            # 【锚点归零】
+            # 冷组装耗掉的那些时间**不属于回放**——
+            # 回放的起点是「数据开始播的那一刻」，不是「服务启动那一刻」。
+            # 把它算进去，时钟会凭空领先一大截。
+            #
+            # 【为什么不能只 `advance()` 再取 offset】
+            # `advance()` 算出的值此时已经饱和到 duration_ms（见上面的说明），
+            # 拿它当 offset 等于把错误固化下来。
+            # 必须**直接归零**。
+            self._session.offset_ms = 0
+            self._session.time_ms = 0
             self._session.started_at = time.monotonic()
+            # 【播放状态也要复位】
+            # `advance()` 在到达终点时会把 `playing` 置 False。
+            # 归零之后显然是「刚开始播」，所以要显式置回 True ——
+            # 否则时钟停在 0 且不推进，回放永远不开始。
+            self._session.playing = self._session.duration_ms > 0
 
     def advance(self) -> int:
         """推进到当前墙钟对应的时刻。"""

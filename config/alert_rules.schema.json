@@ -34,6 +34,21 @@
             "exclusiveMinimum": 0,
             "description": "速度阈值（米/秒）—— speed_exceeded 规则用"
           },
+          "lost_timeout_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "丢失判定阈值（毫秒）—— target_lost 规则用。判定式：当前回放时刻 - 最后有效观测时刻 >= 本值"
+          },
+          "lost_timeout_by_source": {
+            "type": "object",
+            "description": "按感知源分别配置的丢失阈值（毫秒）。键为 source_id，值为毫秒。用于水面（水上）与水下更新频率差异巨大的场景。",
+            "additionalProperties": { "type": "integer", "minimum": 0 }
+          },
+          "lost_timeout_by_domain": {
+            "type": "object",
+            "description": "按关联域分别配置的丢失阈值（毫秒）。键为 surface / underwater。",
+            "additionalProperties": { "type": "integer", "minimum": 0 }
+          },
           "cooldown_ms": {
             "type": "integer",
             "minimum": 0,

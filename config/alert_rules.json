@@ -1,6 +1,6 @@
 {
   "$schema": "./alert_rules.schema.json",
-  "version": "1.0",
+  "version": "1.1",
   "dataset": "mtdsp_0305",
   "rules": [
     {
@@ -18,6 +18,35 @@
         "domains": ["surface"]
       },
       "message": "目标 {target_id} 速度 {speed_mps} 米/秒，超过阈值 {threshold_mps} 米/秒"
+    },
+    {
+      "rule_id": "target_lost",
+      "enabled": true,
+      "type": "target_lost",
+      "label": "目标丢失",
+      "description": "目标在回放时钟上长时间未被观测到时触发。判定式：当前回放时刻 - 最后有效观测时刻 >= 阈值。",
+      "severity": "warning",
+      "cooldown_ms": 30000,
+      "min_consecutive_samples": 1,
+      "lost_timeout_ms": 45000,
+      "lost_timeout_by_source": {
+        "R01": 45000,
+        "A01": 150000,
+        "E01": 15000,
+        "S01": 3000,
+        "S02": 3000,
+        "S03": 3000
+      },
+      "lost_timeout_by_domain": {
+        "surface": 45000,
+        "underwater": 3000
+      },
+      "respect_registered_end": true,
+      "scope": {
+        "sources": [],
+        "domains": []
+      },
+      "message": "目标 {target_id} 已 {elapsed_s} 秒未被观测到（阈值 {timeout_s} 秒，末次观测源 {source_id}）"
     }
   ]
 }

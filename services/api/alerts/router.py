@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 from ..stream import stream_manager
 from ..stream.protocol import MsgType
+from .engine import AlertNotFound, AlertStale
 from .service import alert_service
 
 logger = logging.getLogger("water-security.alerts.router")
@@ -38,6 +39,10 @@ router = APIRouter(prefix="/alerts", tags=["alerts"])
 async def list_alerts(
     dataset: Optional[str] = Query(default=None),
     unacked_only: bool = Query(default=False),
+    include_superseded: bool = Query(
+        default=False,
+        description="是否包含已被新一轮取代的旧告警（默认不含）",
+    ),
 ) -> Dict[str, Any]:
     """列出当前告警。
 
@@ -45,9 +50,18 @@ async def list_alerts(
     前端刷新页面后，WS 连接是新的 —— 不会收到「历史上的告警」。
     必须靠这个接口拉全量，才能恢复界面上的告警列表
     （含已确认状态）。
+
+    【为什么默认隐藏 superseded】
+    回放循环每 30 秒一轮，每轮同一目标都会产生一条新告警。
+    若把旧轮次的一并返回，前端列表里同一个目标会有几十条 ——
+    等于没有列表。
+    默认只返回「当前有效」的告警（未被取代的），
+    历史需要时用 `include_superseded=true` 显式取。
     """
     service = alert_service.ensure_ready(dataset)
     records = service.list_alerts()
+    if not include_superseded:
+        records = [r for r in records if not r.superseded]
     if unacked_only:
         records = [r for r in records if not r.acked]
     return {
@@ -65,6 +79,14 @@ async def ack_alert(
 ) -> Dict[str, Any]:
     """确认（或取消确认）一条告警。
 
+    【为什么要区分 404 与 409】
+    - 404 —— ID 不存在（客户端传错了）
+    - 409 —— ID 存在，但**已不是最新一轮**（回放循环后产生了新告警）
+
+    两种情况对用户来说完全不一样：
+    409 时告警就在列表里，只是过期了 —— 前端应提示「该告警已过期」并刷新；
+    404 时是纯粹的数据错误。
+
     【为什么落盘成功后才广播】
     如果先广播后落盘，而落盘失败了 —— 其他客户端显示「已确认」，
     但重启后这条告警又变回未确认。
@@ -72,9 +94,21 @@ async def ack_alert(
     所以顺序是：**先写成功 → 再广播**。
     """
     service = alert_service.ensure_ready()
-    record = service.ack(alert_id, acked)
-    if record is None:
+    try:
+        result = service.ack_detailed(alert_id, acked)
+    except AlertNotFound:
         raise HTTPException(status_code=404, detail=f"告警不存在：{alert_id}")
+    except AlertStale as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "该告警已过期，请刷新列表",
+                "alert_id": alert_id,
+                "latest_alert_id": exc.latest_id,
+            },
+        )
+
+    record = result.record
 
     if broadcast:
         try:

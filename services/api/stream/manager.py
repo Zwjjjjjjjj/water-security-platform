@@ -33,6 +33,7 @@ tick 就被拖住 —— 前端拿不到校准信号，播放头开始漂移。
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import threading
 import time
@@ -100,6 +101,13 @@ class StreamManager:
         self._started_at_wall: Optional[float] = None
         #: 观测发布延迟统计（观测进入缓冲 → 进入订阅者队列）
         self._latencies_ms: List[float] = []
+        #: 注册表声明的目标结束时刻缓存
+        #:
+        #: 【为什么要缓存】
+        #: 它每 tick 都要用一次（每秒），而读文件 + 解析 JSON
+        #: 对一个**每轮都不变**的静态配置来说太浪费。
+        #: 回放循环重置时不需要清 —— 注册表不随回放变化。
+        self._registry_end_cache: Optional[Dict[str, int]] = None
 
     # -- 生命周期 -----------------------------------------------------------
 
@@ -264,11 +272,28 @@ class StreamManager:
                         source.reset()
                         self.clock.reset(0)
                         self._started_at = time.monotonic()
+                        # 【终点最后一次判定】
+                        # 回放终点是**判定「目标丢失」最关键的时刻** ——
+                        # 一个目标最后一次观测在 280 s、阈值 30 s，
+                        # 那它在 310 s 才「丢失」，而数据集只到 302 s。
+                        # 若先重置时钟再判定，这个目标就永远不会被报出来。
+                        #
+                        # 所以顺序必须是：
+                        #   ① 用**终点时刻**做最后一次判定
+                        #   ② 再重置本轮状态
+                        #
+                        # 注意：终点时刻要用**数据集时长**，
+                        # 不能用 `clock.current_time_ms()` ——
+                        # 时钟可能还没走到终点就发现源耗尽了。
+                        self._final_lost_check(stream_id)
                         # 【重建回放判定状态】
                         # 回放时间轴归零 → 数据集时间会往回走。
                         # 若不清引擎状态，`last_trigger_ms` 还留着上一轮的大时间戳，
                         # 新一轮的 `elapsed` 变成负数 → 永远小于冷却期
                         # → **这一轮再也不会触发告警**。
+                        #
+                        # 【注意】重置只影响**规则的运行状态**，
+                        # 已产生、已确认的告警记录继续持久化在 `alerts.json`。
                         self._reset_alert_state()
                         logger.info(
                             "回放一轮结束（本轮 %d 条观测），开始下一轮",
@@ -278,11 +303,55 @@ class StreamManager:
                         # 会被误读成「后面几轮没发数据」
                         self._observations_published = 0
                     else:
+                        # 【非循环模式：终点也要做最后一次判定】
+                        self._final_lost_check(stream_id)
                         logger.info("回放结束：共发布 %d 条观测", self._observations_published)
                         self._stop.wait(0.2)
                         break
 
             self._stop.wait(step_ms / 1000.0)
+
+    def _final_lost_check(self, stream_id: str) -> None:
+        """回放终点做最后一次目标丢失判定。
+
+        【为什么要单独一个方法】
+        终点判定有两个特别之处：
+        1. 用**数据集时长**作为「当前回放时刻」，
+           而不是时钟的当前值 —— 时钟可能还没走到终点
+           （源耗尽与时钟推进是两条独立的路径）；
+        2. 必须在 `reset_replay_state()` **之前**做 ——
+           重置会把「最后观测时刻」的基线清掉，
+           之后再判定就没有基线可比了。
+
+        【为什么终点判定很重要】
+        丢失阈值是「距上次观测超过 N 秒」。
+        数据集在 302 s 结束，而一个目标的最后一次观测可能在 280 s。
+        若阈值是 30 s，那它要到 310 s 才「丢失」—— 超出数据集了。
+        终点判定正是为了让这种情况**在终点那一刻**被正确报出来，
+        而不是永远沉默。
+        """
+        try:
+            from ..alerts.service import alert_service
+
+            duration_ms = self.clock.session.duration_ms
+            if duration_ms <= 0:
+                return
+            # 【必须确认本轮真的播过】
+            # 源在回放**还没开始**时就可能看起来「已耗尽」
+            # （比如启动时游标就是 0，而 total 也是 0 的边界情况，
+            #  或者冷组装后第一次循环）。
+            # 此时一条观测都没发出去，
+            # 判定「所有目标都丢失」是彻底错误的 ——
+            # 基线全是 None，差值算出来是「数据集全长」。
+            if self._observations_published <= 0:
+                logger.debug("本轮尚未发布任何观测，跳过终点丢失判定")
+                return
+            engine = alert_service.engine
+            produced = engine.check_lost(duration_ms, self._registry_ends())
+            for rec in produced:
+                self._publish_alert(rec, stream_id)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("终点目标丢失判定失败（已忽略）：%s", exc)
 
     def _flush_alerts(self) -> None:
         """按节流间隔把告警的批量更新落盘。"""
@@ -317,14 +386,108 @@ class StreamManager:
 
             engine = alert_service.engine
             produced = engine.observe(obs)
+            # 【目标丢失的基线更新】
+            # 与速度规则**分开** —— 速度规则是「这条观测本身超阈了没」，
+            # 目标丢失是「这个目标最近还见不见得到」。
+            # 后者只要看到目标就更新基线，与速度无关。
+            engine.observe_lost(obs)
             for rec in produced:
-                self.publisher.publish(
-                    MsgType.ALERT,
-                    rec.to_dict(),
-                    stream_id,
-                )
+                self._publish_alert(rec, stream_id)
         except Exception as exc:  # pragma: no cover
             logger.warning("告警判定失败（已忽略）：%s", exc)
+
+    def _publish_alert(self, rec: Any, stream_id: str) -> None:
+        """推送一条新告警，并告知客户端哪些旧告警被它取代。
+
+        【为什么要带上「被取代的旧告警 ID」】
+        回放每 30 秒一轮，每轮同一目标都会产生一条新告警。
+        客户端若只收到新告警，它无法知道**哪条旧告警该从列表里移除** ——
+        只能自己按 (rule_id, target_id) 去猜。
+        而客户端上可能还显示着别处带来的旧记录，猜错就误删别人的告警。
+
+        所以服务端直接把「这条新告警取代了谁」一起推过去，
+        客户端照单移除即可 —— 服务端是唯一权威。
+
+        【为什么旧告警不删而要「标记」】
+        见 `AlertStore.supersede_others` 的说明。
+        """
+        try:
+            from ..alerts.service import alert_service
+
+            payload = rec.to_dict()
+            superseded = alert_service.store.find_superseded_by(rec.alert_id)
+            if superseded:
+                payload["superseded_alert_ids"] = [r.alert_id for r in superseded]
+                # 一并带上被取代者的轮次 —— 客户端可以显示「第 N 轮」
+                payload["trigger_count"] = rec.trigger_count
+            self.publisher.publish(MsgType.ALERT, payload, stream_id)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("告警推送失败（已忽略）：%s", exc)
+
+    def _check_lost_alerts(self, stream_id: str) -> None:
+        """按服务端权威回放时钟检查目标丢失。
+
+        【为什么在 tick 线程里做】
+        目标丢失是**时间驱动**的判定 —— 没有新观测时它也要继续检查
+        （「这个目标已经 40 秒没出现了」这句话，
+        只有在**没有**观测的时候才有意义）。
+
+        而 tick 线程每秒跑一次，用的正是**权威回放时刻**：
+        - 暂停时 `clock.advance()` 不推进 → 差值不变 → 不误报
+        - 倍速时回放时刻按数据时间推进 → 阈值语义正确
+        - 观测线程里做的话，暂停/倍速的语义会变得含糊
+
+        【为什么不在观测线程里做】
+        观测线程只在有新观测时才跑。回放末尾目标停止更新后，
+        观测线程就不再有动静 —— 恰好是最需要判定丢失的时候，
+        反而不会触发。
+        """
+        try:
+            from ..alerts.service import alert_service
+
+            engine = alert_service.engine
+            # 【用时钟的当前时刻，不用观测的时刻】
+            # 观测时刻是「最后一条观测的数据集时刻」，
+            # 权威回放时刻是「现在播放到哪儿了」——
+            # 判定式要用后者。
+            now_ms = self.clock.current_time_ms()
+            produced = engine.check_lost(now_ms, self._registry_ends())
+            for rec in produced:
+                self._publish_alert(rec, stream_id)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("目标丢失判定失败（已忽略）：%s", exc)
+
+    def _registry_ends(self) -> Dict[str, int]:
+        """取注册表声明的目标结束时刻 —— 用于区分「正常离场」与「意外丢失」。
+
+        【为什么要这个】
+        T005 只活到 77 s。回放走到 77 s 之后再也看不到它 ——
+        但注册表**声明**了它的结束时刻，
+        所以那是「正常离场」而不是「丢了」。
+        不区分的话，规则会在每次回放到 77 s 之后报一条假告警。
+        """
+        if self._registry_end_cache is not None:
+            return self._registry_end_cache
+
+        ends: Dict[str, int] = {}
+        try:
+            from ..config import registry
+
+            paths = registry.paths(registry.default())
+            if paths.config_registry.exists():
+                with paths.config_registry.open("r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                for item in payload.get("targets", {}).get("items", []) or []:
+                    gid = item.get("global_track_id")
+                    end = item.get("active_until_ms")
+                    if gid and end is not None:
+                        ends[gid] = int(end)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("读取注册表结束时刻失败（已忽略）：%s", exc)
+            ends = {}
+
+        self._registry_end_cache = ends
+        return ends
 
     # -- tick ---------------------------------------------------------------
 
@@ -351,6 +514,10 @@ class StreamManager:
                 self.clock.advance()
                 self.publisher.publish_tick(self.clock.current_time_ms(), stream_id)
                 self._ticks_published += 1
+                # 【目标丢失判定】
+                # 用权威回放时刻 + 服务端时钟推进 ——
+                # 暂停时不推进（不计时），倍速时按数据时间累计。
+                self._check_lost_alerts(stream_id)
                 # 批量落盘 `last_seen_ms` —— tick 是天然的节拍点
                 #
                 # 【为什么不放在观测线程里】

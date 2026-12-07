@@ -81,6 +81,17 @@ BATCH_WRITE_INTERVAL_S = 2.0
 #: 未确认的告警**永远保留** —— 那是还没处理的事，不能被清掉。
 MAX_RECORDS = 200
 
+#: 被取代（superseded）的告警保留上限
+#:
+#: 【为什么也要有上限】
+#: superseded 记录虽然冗余，但保留一小批能让人看出
+#: 「这个目标在最近几轮里反复出问题」——
+#: 比如 T003 连丢 20 轮，光看最新一条只知道「现在还丢着」，
+#: 看最近 10 条 superseded 才知道「一直丢」。
+#:
+#: 超过这个数就砍最老的 —— 它们的信息已被最新一轮完全继承。
+MAX_SUPERSEDED_RECORDS = 50
+
 
 @dataclass
 class AlertRecord:
@@ -120,6 +131,22 @@ class AlertRecord:
     acked_at_ms: Optional[int] = None
     #: 触发次数（每次「恢复后再超速」+1）—— 用于观察重复触发
     trigger_count: int = 1
+    #: 是否已被**新一轮**同类告警取代
+    #:
+    #: 【为什么需要这个字段】
+    #: 回放是循环的 —— 每 30 秒一轮，每轮同一个目标都会重新触发。
+    #: 若旧轮次的未确认告警一直保留，告警列表里同一个目标会堆几十条，
+    #: 用户的待办被历史淹没（实测 1420 条里绝大部分是这样的僵尸记录）。
+    #:
+    #: 【为什么不用「直接删掉」】
+    #: 删掉就丢失了「这个目标已经连续丢了 20 轮」这个信息。
+    #: 标记为 superseded 后：
+    #: - 前端默认**不显示**它（只有最新一条在待办列表里）
+    #: - 但历史统计仍能看到它
+    #: - `trigger_count` 也保留了轮次信息
+    superseded: bool = False
+    #: 被哪条告警取代（新版 alert_id）
+    superseded_by: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -233,6 +260,71 @@ class AlertStore:
 
     # -- 写入 ---------------------------------------------------------------
 
+    def supersede_others(self, rule_id: str, target_id: str, new_alert_id: str) -> int:
+        """把同一去重键下的**其他**未确认告警标记为「已被取代」。
+
+        【为什么需要】
+        回放每 30 秒一轮，每轮同一个目标都会重新触发一条告警。
+        若旧轮次的告警一直留着，告警列表里同一个目标会堆几十条 ——
+        用户的待办被历史淹没（实测 1420 条里绝大多数是这样的僵尸记录）。
+
+        【标记而不是删除】
+        删除会丢掉「这个目标连续丢了 20 轮」这个信息。
+        标记后：
+        - 前端默认不显示 superseded 的（只有最新一条在待办里）
+        - 历史统计仍能看到
+        - `trigger_count` 保留了轮次信息
+
+        【为什么不碰已确认的】
+        已确认的告警是「用户处理过的历史」，不该被新一轮改写状态。
+
+        【为什么不动 superseded 的 superseded】
+        一条已经 superseded 的记录，再被标记一次没有意义 ——
+        它已经是历史了。跳过它能省掉大量无谓写盘。
+
+        Returns:
+            被标记的记录数。
+        """
+        with self._lock:
+            changed = 0
+            for rec in self._alerts.values():
+                if rec.rule_id != rule_id or rec.target_id != target_id:
+                    continue
+                if rec.alert_id == new_alert_id:
+                    continue
+                if rec.acked or rec.superseded:
+                    continue
+                rec.superseded = True
+                rec.superseded_by = new_alert_id
+                self._dirty = True
+                changed += 1
+            if changed:
+                logger.debug(
+                    "已取代 %d 条旧告警：rule=%s target=%s 新=%s",
+                    changed,
+                    rule_id,
+                    target_id,
+                    new_alert_id,
+                )
+            return changed
+
+    def find_superseded_by(self, new_alert_id: str) -> List[AlertRecord]:
+        """找出被 `new_alert_id` 取代的记录。
+
+        【为什么需要】
+        WS 推送新告警时，客户端需要知道**哪些旧告警不再有效**，
+        才能把它们从待办列表里移除。
+        光推新告警，客户端只能自己按 (rule, target) 去猜该删谁 ——
+        而它可能同时显示着别处的旧记录，猜错就误删。
+
+        Returns:
+            被该新告警取代的记录列表（通常 0~1 条）。
+        """
+        with self._lock:
+            return [
+                r for r in self._alerts.values() if r.superseded_by == new_alert_id
+            ]
+
     def upsert(self, rec: AlertRecord, critical: bool = True) -> bool:
         """写入/更新一条告警。
 
@@ -299,13 +391,20 @@ class AlertStore:
             return rec
 
     def _prune_locked(self) -> int:
-        """清理过老的已确认告警 —— **调用方必须已持锁**。
+        """清理过老的告警 —— **调用方必须已持锁**。
 
         【保留什么】
-        - **未确认的**：永远保留。那是还没人处理的事，
+        - **未确认且未被取代的**：永远保留。那是还没人处理的事，
           清掉就等于「悄悄把用户的待办扔了」。
         - **已确认的**：只保留最近 `MAX_RECORDS` 条。
           它们是历史记录，有参考价值，但不该无限堆积。
+        - **已被取代的（superseded）**：按 `MAX_SUPERSEDED_RECORDS` 保留一批。
+
+        【为什么 superseded 可以被清理，而未确认不能】
+        superseded 的含义是「同类告警已经产生了更新的一轮」。
+        它的**信息已被新记录继承**（新记录的 trigger_count 更大），
+        所以旧记录只是冗余快照，丢掉不丢信息。
+        而未确认的告警是**用户唯一的待办线索** —— 丢了就真丢了。
 
         【按什么排序】
         用 `last_seen_ms`（最近一次命中）而不是 `first_trigger_ms`。
@@ -317,24 +416,49 @@ class AlertStore:
         若按总数算，会出现「未确认很多时，已确认的刚写进去就被清掉」——
         用户刚处理完、想留个记录，结果立刻没了。
         """
-        unacked = [r for r in self._alerts.values() if not r.acked]
+        unacked = [
+            r for r in self._alerts.values() if not r.acked and not r.superseded
+        ]
         acked = [r for r in self._alerts.values() if r.acked]
-        if len(acked) <= MAX_RECORDS:
-            return 0
+        superseded = [r for r in self._alerts.values() if r.superseded and not r.acked]
 
-        # 已确认的太多 → 砍掉最老的
-        acked.sort(key=lambda r: (r.last_seen_ms, r.alert_id), reverse=True)
-        keep_acked = acked[:MAX_RECORDS]
-        removed = len(acked) - len(keep_acked)
+        # -- superseded：按数量上限清理 --
+        removed_superseded = 0
+        if len(superseded) > MAX_SUPERSEDED_RECORDS:
+            superseded.sort(key=lambda r: (r.last_seen_ms, r.alert_id), reverse=True)
+            keep_superseded = superseded[:MAX_SUPERSEDED_RECORDS]
+            removed_superseded = len(superseded) - len(keep_superseded)
+            superseded_ids = {r.alert_id for r in keep_superseded}
+        else:
+            superseded_ids = {r.alert_id for r in superseded}
 
+        # -- acked：按数量上限清理 --
+        removed_acked = 0
+        keep_acked_ids: set[str] = set()
+        if len(acked) > MAX_RECORDS:
+            acked.sort(key=lambda r: (r.last_seen_ms, r.alert_id), reverse=True)
+            keep_acked_ids = {r.alert_id for r in acked[:MAX_RECORDS]}
+            removed_acked = len(acked) - len(keep_acked_ids)
+
+        removed = removed_superseded + removed_acked
         if removed <= 0:
             return 0
 
-        keep_ids = {r.alert_id for r in keep_acked} | {r.alert_id for r in unacked}
+        keep_ids = (
+            {r.alert_id for r in unacked}
+            | keep_acked_ids
+            | superseded_ids
+        )
         for alert_id in list(self._alerts.keys()):
             if alert_id not in keep_ids:
                 del self._alerts[alert_id]
-        logger.info("已清理 %d 条过老的已确认告警（保留 %d 条）", removed, len(self._alerts))
+        logger.info(
+            "已清理告警 %d 条（已确认 %d / 已被取代 %d，保留 %d 条）",
+            removed,
+            removed_acked,
+            removed_superseded,
+            len(self._alerts),
+        )
         return removed
 
     def maybe_flush(self) -> bool:

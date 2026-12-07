@@ -49,6 +49,40 @@ logger = logging.getLogger("water-security.alerts.engine")
 ALERT_ID_PREFIX = "alert"
 
 
+# ---------------------------------------------------------------------------
+# 确认异常
+# ---------------------------------------------------------------------------
+
+class AlertAckError(Exception):
+    """确认告警失败的基类。"""
+
+
+class AlertNotFound(AlertAckError):
+    """告警 ID 不存在。"""
+
+    def __init__(self, alert_id: str) -> None:
+        super().__init__(f"告警不存在：{alert_id}")
+        self.alert_id = alert_id
+
+
+class AlertStale(AlertAckError):
+    """告警存在，但已不是最新一轮 —— 确认它会误标新一轮。"""
+
+    def __init__(self, alert_id: str, latest_id: Optional[str] = None) -> None:
+        super().__init__(f"告警已过期：{alert_id}（当前最新：{latest_id}）")
+        self.alert_id = alert_id
+        self.latest_id = latest_id
+
+
+@dataclass
+class AckResult:
+    """确认结果 —— 成功时携带更新后的记录。"""
+
+    record: AlertRecord
+    #: 若失败，这里是「当前最新的告警 ID」—— 供前端提示
+    stale_id: Optional[str] = None
+
+
 @dataclass
 class AlertRule:
     """一条告警规则 —— 从配置加载。"""
@@ -66,6 +100,25 @@ class AlertRule:
     message: str = ""
     enabled: bool = True
 
+    # -- target_lost 专用 ---------------------------------------------------
+    #: 丢失判定阈值（毫秒）—— 通用兜底值
+    lost_timeout_ms: int = 30_000
+    #: 按感知源分别配置的阈值（毫秒）
+    lost_timeout_by_source: Dict[str, int] = field(default_factory=dict)
+    #: 按关联域分别配置的阈值（毫秒）
+    lost_timeout_by_domain: Dict[str, int] = field(default_factory=dict)
+    #: 正常离场判定：注册表里 `active_until_ms` 小于等于本值的目标
+    #: 视为「正常结束」，不触发丢失告警。
+    #:
+    #: 【为什么要这个】
+    #: T005 只活到 77 s —— 之后回放里再也看不到它。
+    #: 那不是「丢了」，那是「走了」。
+    #: 区别在于：注册表**声明**了它的结束时刻，
+    #: 而「丢失」指的是**声明之外**的意外中断。
+    #: 所以判定是：目标观测到的最后时刻 >= 注册表声明的结束时刻
+    #: → 正常离场；否则 → 意外丢失。
+    respect_registered_end: bool = True
+
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "AlertRule":
         scope = data.get("scope") or {}
@@ -82,6 +135,14 @@ class AlertRule:
             domains=list(scope.get("domains") or []),
             message=data.get("message", ""),
             enabled=bool(data.get("enabled", True)),
+            lost_timeout_ms=int(data.get("lost_timeout_ms", 30_000)),
+            lost_timeout_by_source={
+                k: int(v) for k, v in (data.get("lost_timeout_by_source") or {}).items()
+            },
+            lost_timeout_by_domain={
+                k: int(v) for k, v in (data.get("lost_timeout_by_domain") or {}).items()
+            },
+            respect_registered_end=bool(data.get("respect_registered_end", True)),
         )
 
     def applies_to(self, obs: Observation) -> bool:
@@ -89,6 +150,34 @@ class AlertRule:
         if self.sources and obs.source_id not in self.sources:
             return False
         return True
+
+    def timeout_for(self, source_id: str, domain: str) -> int:
+        """取该观测适用的丢失阈值（毫秒）。
+
+        【优先级：源 > 域 > 通用】
+        源是最精确的口径 —— 同一个域里，雷达和 AIS 的
+        更新频率可能差一个数量级（AIS 中位 17 s vs 雷达中位 3 s）。
+        所以先按源找，找不到再按域，最后用通用值。
+
+        【为什么要分级】
+        实测数据（mtdsp_0305）：
+            R01 雷达    间隔 P99 = 27 s  → 阈值 45 s
+            A01 AIS     间隔 P99 = 112 s → 阈值 150 s
+            E01 光电    间隔 P99 = 7 s   → 阈值 15 s
+            S01/S02/S03 间隔 P99 = 0.45 s → 阈值 3 s
+        统一阈值无论怎么定都不行：
+            30 s → 雷达正常空洞（27 s）逼近阈值，水下（0.2 s）永不触发
+            150 s → 水下要等 150 秒才可能触发，实际上等于关掉
+        """
+        if source_id:
+            v = self.lost_timeout_by_source.get(source_id)
+            if v is not None:
+                return v
+        if domain:
+            v = self.lost_timeout_by_domain.get(domain)
+            if v is not None:
+                return v
+        return self.lost_timeout_ms
 
 
 @dataclass
@@ -113,6 +202,28 @@ class _TargetState:
     last_seen_ms: Optional[int] = None
     #: 最近一次观测速度
     last_speed_mps: Optional[float] = None
+    # -- target_lost 专用 ---------------------------------------------------
+    #: 该目标**适用**的丢失阈值（毫秒）
+    #:
+    #: 【为什么要按目标存，而不是每次现算】
+    #: 阈值取决于「这个目标最后一次是被哪个源看到的」——
+    #: T002 最后一次被 AIS 看到（AIS 间隔本来就大，阈值 150 s），
+    #: 中途被雷达看到一次就换成 45 s 的话，
+    #: 「丢失」的判定标准会在目标存活期间**反复横跳**。
+    #: 记下来，取「最后一次观测所属源」的阈值，才稳定。
+    lost_timeout_ms: Optional[int] = None
+    #: 最后一次有效观测所属的感知源
+    last_source_id: str = ""
+    #: 该目标的关联域（surface / underwater）
+    domain: str = ""
+    #: 该目标的注册表声明结束时刻（数据集内毫秒）
+    #:
+    #: 【为什么存这个】
+    #: 用来区分「正常离场」与「意外丢失」：
+    #: 观测到的最后时刻 >= 注册表声明的结束时刻 → 正常离场，不告警。
+    registered_end_ms: Optional[int] = None
+    #: 本轮是否已经为该目标触发过丢失告警
+    lost_fired: bool = False
 
 
 class AlertEngine:
@@ -360,6 +471,17 @@ class AlertEngine:
             acked=False,
             trigger_count=prev_count + 1,
         )
+        # 【把同键的旧轮次告警标记为「已被取代」】
+        # 回放每轮都会为同一目标产生一条新告警，
+        # 不处理的话待办列表会被历史淹没（实测 1420 条里绝大多数是僵尸）。
+        # 详见 `AlertStore.supersede_others` 的说明。
+        #
+        # 【顺序：先取代，再落盘】
+        # 若先落盘（critical=True 会立刻写文件）再标记，
+        # 标记只进内存、还没落盘 —— 此时进程崩溃，
+        # 磁盘上就是「旧告警未被取代 + 新告警已存在」的不一致状态。
+        # 先标记再落盘，两者一起进同一次原子写。
+        self._store.supersede_others(rule.rule_id, obs.target_id, alert_id)
         # 首次触发是**关键写** —— 必须先落盘成功，再推送
         self._store.upsert(rec, critical=True)
         self._current[key] = alert_id
@@ -424,6 +546,15 @@ class AlertEngine:
     def ack(self, alert_id: str, acked: bool = True) -> Optional[AlertRecord]:
         """确认/取消确认一条告警。
 
+        【返回值语义】
+        - `AlertRecord` —— 确认成功
+        - `None` —— 失败（告警不存在，或告警已过期）
+
+        【为什么不区分「不存在」和「已过期」】
+        这两种情况对**调用方**的处置是一样的：都不能确认。
+        但 HTTP 层需要区分（404 vs 409），
+        所以这里另外提供 `ack_detailed()`，用异常类型表达原因。
+
         【为什么确认接口按 alert_id 校验】
         「恢复正常后再次超速」会生成新 ID。
         如果用户开着旧页面，点确认时 alert_id 是**旧轮次**的，
@@ -440,6 +571,23 @@ class AlertEngine:
         所以另设 `_latest`：记录每个去重键**最后一次产生**的告警 ID，
         它只增不减。
         """
+        try:
+            return self.ack_detailed(alert_id, acked).record
+        except AlertAckError:
+            return None
+
+    def ack_detailed(self, alert_id: str, acked: bool = True) -> "AckResult":
+        """确认告警 —— 带明确的失败原因。
+
+        【为什么要单独的「详细」版本】
+        HTTP 层要把「告警不存在」和「告警已过期」区分开：
+        - 不存在 → 404（客户端传错了 ID）
+        - 已过期 → 409（ID 存在，但已不是最新一轮）
+
+        两者都返回 404 的话，前端无法给出正确提示 ——
+        用户看到「告警不存在」，但实际上这条告警就在列表里，
+        只是他已经过期了。
+        """
         with self._lock:
             # 【先查过期，再写盘】
             # 顺序很重要：若先写盘再判定过期，就得写一次、撤一次 ——
@@ -447,7 +595,7 @@ class AlertEngine:
             # 先判定，确认不是过期告警才落盘。
             rec = self._store.get(alert_id)
             if rec is None:
-                return None
+                raise AlertNotFound(alert_id)
 
             key = (rec.rule_id, rec.target_id)
             latest_id = self._latest.get(key)
@@ -455,10 +603,13 @@ class AlertEngine:
                 logger.info(
                     "拒绝确认过期告警：id=%s 最新告警=%s", alert_id, latest_id
                 )
-                return None
+                raise AlertStale(alert_id, latest_id)
 
             # 通过过期校验 —— 落盘
-            return self._store.ack(alert_id, acked)
+            updated = self._store.ack(alert_id, acked)
+            if updated is None:  # pragma: no cover
+                raise AlertNotFound(alert_id)
+            return AckResult(record=updated, stale_id=None)
 
     # -- 回放状态重建 -------------------------------------------------------
 
@@ -487,28 +638,225 @@ class AlertEngine:
                 "回放状态已重建（最新告警 %d 条保留）", len(self._latest)
             )
 
-    # -- 目标丢失（后续接入） -----------------------------------------------
+    # -- 目标丢失 -----------------------------------------------------------
 
-    def update_last_seen(self, obs: Observation) -> None:
-        """更新目标的最后观测时刻 —— 供 target_lost 规则使用。"""
+    def observe_lost(self, obs: Observation) -> None:
+        """记录一次有效观测 —— 供 target_lost 规则更新「最后观测时刻」。
+
+        【为什么不用 obs.time_ms 单独算】
+        「最后有效观测时刻」是**本轮回放**里的最后一个观测时刻。
+        回放跳转/循环时它必须跟着重置，
+        否则上一轮的时间戳会留在状态里 ——
+        新的回放时刻比它小 → 差值为负 → 永远判定为「没丢失」，
+        或者更糟：算出一个巨大的正差值 → **立刻误报丢失**。
+        """
         if obs.target_id is None:
             return
         with self._lock:
             for rule in self._rules:
                 if rule.type != "target_lost":
                     continue
+                if not rule.applies_to(obs):
+                    continue
                 key = (rule.rule_id, obs.target_id)
                 state = self._states.setdefault(key, _TargetState())
-                state.last_seen_ms = obs.time_ms
+                # 只前进，不后退 ——
+                # 回放循环时旧观测可能乱序到达，
+                # 用 max 保证「最后观测时刻」单调不减。
+                if state.last_seen_ms is None or obs.time_ms > state.last_seen_ms:
+                    state.last_seen_ms = obs.time_ms
+                    state.last_source_id = obs.source_id or ""
+                    state.lost_timeout_ms = rule.timeout_for(
+                        obs.source_id or "", obs.domain or ""
+                    )
+                    state.domain = obs.domain or ""
+                    # 【重新见到目标 → 丢失状态清零】
+                    # 目标回来了，之前那轮「丢失」就结束了。
+                    # 不清的话，同一目标在本轮内第二次丢失时
+                    # 会被当成「同一轮持续丢失」，永远不重新告警。
+                    state.lost_fired = False
 
-    def check_lost(self, current_time_ms: int) -> List[AlertRecord]:
-        """检查是否有目标超时未出现 —— 供 target_lost 规则使用。
+    def check_lost(
+        self,
+        current_time_ms: int,
+        registry_ends: Optional[Dict[str, int]] = None,
+    ) -> List[AlertRecord]:
+        """检查是否有目标超时未出现 —— 目标丢失判定。
 
-        【首批不启用】
-        目标丢失的阈值语义（多长算丢失）与「回放时钟」
-        的关系需要更多确认，先留接口。
+        【判定式】
+            当前回放时刻 - 最后有效观测时刻 >= 阈值
+
+        【为什么用「服务端权威回放时钟」】
+        1. 前端各自的播放头不同（RAF 推进 + tick 校准），
+           不同浏览器看到的「当前时刻」有差异；
+        2. 前端可能没连上 —— 那就没人判定了；
+        3. 告警要落盘 —— 落盘是服务端职责。
+        所以判定必须在服务端、用服务端的回放时钟。
+
+        【暂停期间不计时】
+        暂停时回放时刻**不推进**（`StreamSession.advance` 在
+        `playing=False` 时直接返回当前值），
+        所以 `current_time_ms` 不变 → 差值不变 → 不会误报。
+        这不是靠额外判断实现的，而是**时钟语义自带**。
+
+        【倍速按数据时间累计】
+        回放时刻本身就是**数据集内时刻**，
+        10 倍速播放时它推进得更快 ——
+        「距上次观测 30 秒数据集时间」这个语义在倍速下依然成立。
+        阈值比较的是**数据集时间**，与墙钟无关。
+
+        【只对本轮已观测过的目标计时】
+        只有 `last_seen_ms is not None` 的目标才参与判定。
+        没观测过的目标没有基线 —— 若给它计时，
+        会把「从未出现」误判成「丢失了 30 秒」。
+
+        Args:
+            current_time_ms: 服务端权威回放时刻（数据集内毫秒）
+            registry_ends: target_id → 注册表声明的结束时刻
+                （用于区分「正常离场」与「意外丢失」）
+
+        Returns:
+            本次新产生的告警列表。
         """
-        return []
+        produced: List[AlertRecord] = []
+        registry_ends = registry_ends or {}
+
+        with self._lock:
+            for rule in self._rules:
+                if rule.type != "target_lost":
+                    continue
+
+                for (rule_id, target_id), state in list(self._states.items()):
+                    if rule_id != rule.rule_id:
+                        continue
+                    if state.last_seen_ms is None:
+                        # 【没观测过 → 不计时】
+                        continue
+                    if state.lost_fired:
+                        # 本轮已经报过 —— 同一轮不重复报
+                        continue
+
+                    timeout_ms = state.lost_timeout_ms
+                    if timeout_ms is None:
+                        timeout_ms = rule.timeout_for(
+                            state.last_source_id, state.domain
+                        )
+
+                    elapsed = current_time_ms - state.last_seen_ms
+                    if elapsed < timeout_ms:
+                        continue
+
+                    # --- 正常离场 vs 意外丢失 ---
+                    #
+                    # 【为什么要区分】
+                    # T005 只活到 77 s —— 注册表明确声明了它的结束时刻。
+                    # 之后回放里看不到它，那是**正常结束**，不是「丢了」。
+                    # 如果不区分，规则会在每次回放到 77 s 之后报一条
+                    # 「目标丢失 T005」—— 而它本来就该走了。
+                    #
+                    # 判据：目标**观测到的最后时刻** >= 注册表声明的结束时刻
+                    # → 说明它活到了声明的尽头 → 正常离场。
+                    declared_end = registry_ends.get(target_id)
+                    if (
+                        rule.respect_registered_end
+                        and declared_end is not None
+                        and state.last_seen_ms >= declared_end
+                    ):
+                        state.lost_fired = True
+                        logger.debug(
+                            "目标正常离场，不触发丢失告警：rule=%s target=%s "
+                            "最后观测=%d 声明结束=%d",
+                            rule_id,
+                            target_id,
+                            state.last_seen_ms,
+                            declared_end,
+                        )
+                        continue
+
+                    rec = self._make_lost_record(
+                        rule, target_id, state, current_time_ms, elapsed, timeout_ms
+                    )
+                    produced.append(rec)
+                    state.lost_fired = True
+
+        return produced
+
+    def _make_lost_record(
+        self,
+        rule: AlertRule,
+        target_id: str,
+        state: _TargetState,
+        current_time_ms: int,
+        elapsed_ms: int,
+        timeout_ms: int,
+    ) -> AlertRecord:
+        """构造一条目标丢失告警记录。
+
+        【为什么复用 `_make_alert_id`】
+        告警 ID 的唯一性要求与速度规则完全一致 ——
+        回放循环时同一目标会在**同一时刻**再次丢失，
+        若 ID 只用 `time_ms`，不同轮次会撞号
+        （实测症状：告警列表只剩 1 条，但 trigger_count 涨到 8）。
+        """
+        alert_id = self._make_alert_id(rule.rule_id, target_id, current_time_ms)
+
+        prev_count = 0
+        prev_id = self._latest.get((rule.rule_id, target_id))
+        if prev_id is not None:
+            prev_rec = self._store.get(prev_id)
+            if prev_rec is not None:
+                prev_count = prev_rec.trigger_count
+
+        message = rule.message or (
+            "目标 {target_id} 已 {elapsed_s} 秒未被观测到（阈值 {timeout_s} 秒）"
+        )
+        try:
+            message = message.format(
+                target_id=target_id,
+                source_id=state.last_source_id,
+                elapsed_s=f"{elapsed_ms / 1000.0:.1f}",
+                timeout_s=f"{timeout_ms / 1000.0:.1f}",
+                label=rule.label,
+            )
+        except (KeyError, IndexError, ValueError):
+            message = (
+                f"{rule.label}：{target_id} 已 "
+                f"{elapsed_ms / 1000.0:.1f} 秒未被观测到"
+            )
+
+        rec = AlertRecord(
+            alert_id=alert_id,
+            rule_id=rule.rule_id,
+            target_id=target_id,
+            source_id=state.last_source_id,
+            first_trigger_ms=current_time_ms,
+            last_seen_ms=state.last_seen_ms or 0,
+            severity=rule.severity,
+            label=rule.label,
+            message=message,
+            acked=False,
+            trigger_count=prev_count + 1,
+        )
+        # 【把同键的旧轮次告警标记为「已被取代」】
+        # 与速度规则同一个理由 —— 回放每轮都会为同一目标产生新告警。
+        #
+        # 【顺序：先取代，再落盘】—— 见速度规则里的说明。
+        self._store.supersede_others(rule.rule_id, target_id, alert_id)
+        # 首次触发是关键写 —— 必须先落盘成功，再推送
+        self._store.upsert(rec, critical=True)
+        key = (rule.rule_id, target_id)
+        self._current[key] = alert_id
+        self._latest[key] = alert_id
+        self._triggered += 1
+        logger.info(
+            "告警触发（目标丢失）：id=%s target=%s 已 %d ms 未观测（阈值 %d ms，末次源=%s）",
+            alert_id,
+            target_id,
+            elapsed_ms,
+            timeout_ms,
+            state.last_source_id,
+        )
+        return rec
 
     # -- 统计 ---------------------------------------------------------------
 

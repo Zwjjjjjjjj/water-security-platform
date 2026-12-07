@@ -148,15 +148,28 @@ def _extract_observations(dataset: str, bundle: Dict[str, Any]) -> List[Observat
     """
     rows: List[Tuple[int, str, Observation]] = []
 
+    # --- 目标 → 关联域 的映射 ---
+    #
+    # 【为什么需要】
+    # 目标丢失的阈值要**按域**分级 ——
+    # 水面观测间隔中位 2 s，水下 0.06 s。
+    # 观测里没有域，就取不对阈值。
+    target_domains: Dict[str, str] = {}
+    for t in bundle.get("targets") or []:
+        gid = t.get("global_track_id")
+        if gid:
+            target_domains[gid] = t.get("domain") or "surface"
+
     for track in bundle.get("tracks") or []:
         target_id = track.get("global_track_id")
         source_id = track.get("source_id") or "?"
         source_track_id = track.get("local_track_id") or track.get("track_id")
+        domain = target_domains.get(target_id or "", "surface")
 
         # 结构 A（实测的扁平形态）：一项 = 一个目标 × 一路传感器
         if track.get("samples"):
             _collect_samples(rows, dataset, target_id, source_id, source_track_id,
-                             track.get("samples") or [])
+                             track.get("samples") or [], domain)
             continue
 
         # 结构 B（嵌套形态）：一项 = 一个目标，内含多路 source_tracks
@@ -164,7 +177,7 @@ def _extract_observations(dataset: str, bundle: Dict[str, Any]) -> List[Observat
             st_source = st.get("source_id") or source_id
             st_local = st.get("track_id") or st.get("source_track_id") or source_track_id
             _collect_samples(rows, dataset, target_id, st_source, st_local,
-                             st.get("samples") or [])
+                             st.get("samples") or [], domain)
 
     rows.sort(key=lambda r: (r[0], r[1]))
     return [r[2] for r in rows]
@@ -177,6 +190,7 @@ def _collect_samples(
     source_id: str,
     source_track_id: Optional[str],
     samples: List[Dict[str, Any]],
+    domain: str = "surface",
 ) -> None:
     """把一组样本转成观测，追加到 rows。"""
     for s in samples:
@@ -197,6 +211,7 @@ def _collect_samples(
             speed_mps=_num(s.get("speed_mps")),
             course_deg=_num(s.get("course_deg")),
             source_track_id=source_track_id,
+            domain=domain,
         )
         rows.append((int(t), source_id, obs))
 

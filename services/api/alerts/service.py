@@ -17,7 +17,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..config import registry
-from .engine import AlertEngine, AlertRule
+from .engine import (
+    AckResult,
+    AlertAckError,
+    AlertEngine,
+    AlertNotFound,
+    AlertRule,
+    AlertStale,
+)
 from .store import AlertRecord, AlertStore
 
 logger = logging.getLogger("water-security.alerts.service")
@@ -117,7 +124,15 @@ class AlertService:
         return self.store.list_alerts()
 
     def ack(self, alert_id: str, acked: bool = True) -> Optional[AlertRecord]:
-        return self.engine.ack(alert_id, acked)
+        """确认告警 —— 失败时返回 None。"""
+        try:
+            return self.engine.ack_detailed(alert_id, acked).record
+        except AlertAckError:
+            return None
+
+    def ack_detailed(self, alert_id: str, acked: bool = True) -> AckResult:
+        """确认告警 —— 失败时抛出具体异常（区分「不存在」与「已过期」）。"""
+        return self.engine.ack_detailed(alert_id, acked)
 
     def stats(self) -> Dict[str, Any]:
         with self._lock:
