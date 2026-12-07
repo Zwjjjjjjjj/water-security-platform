@@ -27,7 +27,7 @@
 
 import { reactive } from 'vue'
 import { API_BASE, RealtimeClient, fetchSnapshot } from './api-client'
-import type { ServerMessage } from './api-client'
+import type { AlertRecord, ServerMessage } from './api-client'
 
 /** 后端流消息信封 —— 字段与 `services/api/stream/protocol.py` 一致 */
 export interface StreamEnvelope {
@@ -55,6 +55,24 @@ export interface StreamObservation {
 }
 
 export type StreamStatus = 'idle' | 'connecting' | 'live' | 'offline' | 'recovering'
+
+/**
+ * 告警列表 —— 前端展示用。
+ *
+ * 【为什么告警要单独一份，不塞进 livePositions】
+ * 告警是**事件**，不是**状态**：
+ * - 位置是「现在在哪」，会一直变
+ * - 告警是「发生过什么」，会累积、会被确认
+ * 两者生命周期不同，混在一起会互相污染。
+ */
+export const alertList = reactive<AlertRecord[]>([])
+
+/** 告警统计 —— 界面徽标用 */
+export const alertStats = reactive({
+  total: 0,
+  unacked: 0,
+  acked: 0,
+})
 
 /** 流会话状态 —— 供界面显示「实时回放」徽标与统计 */
 export const streamState = reactive({
@@ -154,10 +172,31 @@ export function handleStreamMessage(msg: ServerMessage): void {
       break
     }
     case 'alert': {
-      // M7 阶段接入
+      // M7：服务端判定出的新告警 —— 追加到列表
+      const rec = env.data as AlertRecord
+      if (!rec || !rec.alert_id) break
+      // 去重 —— 同一 ID 只保留一条
+      // （seq 缺口重同步时可能收到重复推送）
+      const idx = alertList.findIndex((a) => a.alert_id === rec.alert_id)
+      if (idx >= 0) {
+        alertList[idx] = rec
+      } else {
+        alertList.unshift(rec)
+      }
+      refreshAlertStats()
       break
     }
     case 'alert_ack': {
+      // M7：其他客户端确认了告警 —— 同步本地的确认状态
+      const rec = env.data as AlertRecord
+      if (!rec || !rec.alert_id) break
+      const idx = alertList.findIndex((a) => a.alert_id === rec.alert_id)
+      if (idx >= 0) {
+        alertList[idx] = rec
+      } else {
+        alertList.unshift(rec)
+      }
+      refreshAlertStats()
       break
     }
     case 'error': {
@@ -166,6 +205,62 @@ export function handleStreamMessage(msg: ServerMessage): void {
     }
     default:
       break
+  }
+}
+
+/**
+ * 重新计算告警统计。
+ */
+export function refreshAlertStats(): void {
+  alertStats.total = alertList.length
+  alertStats.acked = alertList.filter((a) => a.acked).length
+  alertStats.unacked = alertStats.total - alertStats.acked
+}
+
+/**
+ * 拉取告警全量 —— 刷新页面 / WS 重连后用。
+ *
+ * 【为什么必须有这一步】
+ * WS 只推**增量**（新产生的告警）。
+ * 页面刷新后连接是新的，历史告警（包括已确认的）收不到。
+ * 只有这个接口能恢复完整列表。
+ */
+export async function loadAlerts(dataset?: string): Promise<void> {
+  try {
+    const { fetchAlerts } = await import('./api-client')
+    const res = await fetchAlerts(dataset)
+    // 整体替换 —— 服务端是权威口径
+    alertList.splice(0, alertList.length, ...(res.alerts || []))
+    refreshAlertStats()
+  } catch (e: any) {
+    streamState.lastError = `告警加载失败：${e?.message || e}`
+  }
+}
+
+/**
+ * 确认告警 —— 落盘成功后才更新本地状态。
+ *
+ * 【为什么不先改本地再发请求】
+ * 若先改本地、后端写失败 → 界面显示「已确认」，但实际没确认，
+ * 刷新页面又变回未确认 —— 界面在骗人。
+ * 正确顺序：等后端返回成功，再更新本地。
+ */
+export async function confirmAlert(
+  alertId: string,
+  acked = true,
+): Promise<boolean> {
+  try {
+    const { ackAlert } = await import('./api-client')
+    const res = await ackAlert(alertId, acked)
+    const idx = alertList.findIndex((a) => a.alert_id === alertId)
+    if (idx >= 0 && res.alert) {
+      alertList[idx] = res.alert
+    }
+    refreshAlertStats()
+    return true
+  } catch (e: any) {
+    streamState.lastError = `确认失败：${e?.message || e}`
+    return false
   }
 }
 

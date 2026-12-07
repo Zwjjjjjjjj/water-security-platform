@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "告警规则配置",
+  "description": "M7 告警规则。规则由服务端观测流驱动：观测到达即判定，命中则产生告警记录。同一 (rule_id, target_id) 只维护一条当前告警；恢复后再次命中且冷却期已结束则开启新一轮（生成新 ID、置为未确认）。",
+  "type": "object",
+  "required": ["version", "rules"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "version": { "type": "string" },
+    "dataset": {
+      "type": "string",
+      "description": "规则适用的数据集名；为空表示适用于所有数据集"
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["rule_id", "type", "label", "threshold_mps", "cooldown_ms", "scope"],
+        "properties": {
+          "rule_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "description": "规则唯一标识；与 target_id 共同构成去重键"
+          },
+          "enabled": { "type": "boolean", "default": true },
+          "type": {
+            "enum": ["speed_exceeded", "target_lost"],
+            "description": "规则类型：speed_exceeded=速度超阈值；target_lost=目标丢失"
+          },
+          "label": { "type": "string", "description": "界面显示名" },
+          "description": { "type": "string" },
+          "threshold_mps": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "速度阈值（米/秒）—— speed_exceeded 规则用"
+          },
+          "cooldown_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "冷却期（毫秒）—— 从最近一次触发开始计算；恢复后再次越阈需等冷却期结束才开启新一轮"
+          },
+          "min_consecutive_samples": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1,
+            "description": "连续多少个采样越阈才触发 —— 过滤单点抖动"
+          },
+          "severity": {
+            "enum": ["info", "warning", "critical"],
+            "default": "warning"
+          },
+          "scope": {
+            "type": "object",
+            "required": ["sources"],
+            "properties": {
+              "sources": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "限定触发的传感器来源；为空表示不限"
+              },
+              "domains": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "限定关联域（surface/underwater）；为空表示不限"
+              }
+            }
+          },
+          "message": {
+            "type": "string",
+            "description": "告警文案模板，支持 {target_id} {speed_mps} {threshold_mps} {source_id}"
+          }
+        }
+      }
+    }
+  }
+}

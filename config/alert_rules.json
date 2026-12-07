@@ -1,0 +1,23 @@
+{
+  "$schema": "./alert_rules.schema.json",
+  "version": "1.0",
+  "dataset": "mtdsp_0305",
+  "rules": [
+    {
+      "rule_id": "speed_exceeded",
+      "enabled": true,
+      "type": "speed_exceeded",
+      "label": "速度超阈值",
+      "description": "目标速度持续超过阈值时触发告警。",
+      "threshold_mps": 6.0,
+      "severity": "warning",
+      "cooldown_ms": 30000,
+      "min_consecutive_samples": 1,
+      "scope": {
+        "sources": ["A01"],
+        "domains": ["surface"]
+      },
+      "message": "目标 {target_id} 速度 {speed_mps} 米/秒，超过阈值 {threshold_mps} 米/秒"
+    }
+  ]
+}

@@ -11,6 +11,7 @@ import { adaptBundle } from '@/water-security/integration/store-adapter'
 import {
   connectStream,
   disconnectStream,
+  loadAlerts,
   setResyncHandler,
   streamState,
 } from '@/water-security/integration/stream-client'
@@ -176,6 +177,14 @@ async function resyncState(): Promise<void> {
   const d = adaptBundle(bundle)
   cached = d
   dataRef.value = d
+  /**
+   * 告警也要重新拉。
+   *
+   * 【为什么】
+   * seq 缺口意味着中间的消息丢了 —— 里面可能就有告警。
+   * 只重拉 bundle 的话，丢掉的告警永远补不回来。
+   */
+  await loadAlerts(health.default_dataset)
 }
 
 export function useWaterDemo() {
@@ -297,6 +306,27 @@ export function useWaterDemo() {
         setResyncHandler(resyncState)
         const health = await fetchHealth()
         if (health.default_dataset) {
+          /**
+           * 拉取告警全量 —— 必须在连 WS **之前**。
+           *
+           * 【为什么顺序重要】
+           * WS 连上后，服务端可能**立刻**推一条新告警。
+           * 如果先连 WS、后拉全量，那么：
+           *   1. WS 推来告警 A（增量）
+           *   2. 拉全量返回 [A, B]（服务端此时的状态）
+           * 全量覆盖增量 → 结果一致，没问题。
+           *
+           * 但反过来（先拉全量、后连 WS）：
+           *   1. 拉全量返回 [A]
+           *   2. WS 推来告警 B
+           * 结果也是 [A, B]，没问题。
+           *
+           * 真正的风险是**并发**：拉全量的请求还在路上时，
+           * WS 已经推了新告警。若全量响应比 WS 消息**晚**到，
+           * 覆盖掉刚推来的那条 —— 告警就丢了。
+           * 先拉后连 + 去重合并 → 彻底规避。
+           */
+          await loadAlerts(health.default_dataset)
           connectStream(health.default_dataset)
         }
       }

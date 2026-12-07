@@ -158,6 +158,69 @@ export async function fetchDatasets(): Promise<DatasetsResponse> {
   return request<DatasetsResponse>('/datasets')
 }
 
+// ---------------------------------------------------------------------------
+// 告警（M7）
+// ---------------------------------------------------------------------------
+
+/** 一条告警 —— 与后端 `services/api/alerts/store.py` 的 `AlertRecord` 一致 */
+export interface AlertRecord {
+  alert_id: string
+  rule_id: string
+  target_id: string
+  source_id: string
+  first_trigger_ms: number
+  last_seen_ms: number
+  speed_mps?: number
+  threshold_mps?: number
+  severity: string
+  label: string
+  message: string
+  acked: boolean
+  acked_at_ms?: number
+  trigger_count: number
+}
+
+export interface AlertsResponse {
+  dataset: string
+  count: number
+  alerts: AlertRecord[]
+}
+
+/**
+ * 拉取当前告警列表。
+ *
+ * 【为什么必须拉全量而不是只靠 WS 推送】
+ * 前端刷新页面后 WS 是新连的 —— 收不到历史告警。
+ * 界面上的告警列表要能恢复（含已确认状态），只能靠这个接口。
+ */
+export async function fetchAlerts(
+  dataset?: string,
+  unackedOnly = false,
+): Promise<AlertsResponse> {
+  const qs = new URLSearchParams()
+  if (dataset) qs.set('dataset', dataset)
+  if (unackedOnly) qs.set('unacked_only', '1')
+  return request<AlertsResponse>(`/alerts?${qs.toString()}`)
+}
+
+/**
+ * 确认（或取消确认）一条告警。
+ *
+ * 【为什么确认走 REST 而不是 WS 消息】
+ * 确认需要**返回值**来区分成功/不存在/已过期，
+ * WS 是单向推送通道，拿不到这些语义。
+ */
+export async function ackAlert(
+  alertId: string,
+  acked = true,
+): Promise<{ ok: boolean; alert: AlertRecord }> {
+  const qs = new URLSearchParams({ acked: acked ? 'true' : 'false' })
+  return request<{ ok: boolean; alert: AlertRecord }>(
+    `/alerts/${encodeURIComponent(alertId)}/ack?${qs.toString()}`,
+    { method: 'POST' },
+  )
+}
+
 /**
  * 取某时刻的完整场景数据包。
  *

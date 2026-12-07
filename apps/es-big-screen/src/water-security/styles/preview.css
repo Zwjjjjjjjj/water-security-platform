@@ -185,3 +185,47 @@
 @media (prefers-reduced-motion:reduce){
   .sensor-dot{animation:none;opacity:.9}
 }
+
+/* ================================================================
+ * 实时告警面板（M7）
+ *
+ * 与「事件提示」分开：
+ *   事件提示 = bundle 自带的静态事件（不可确认）
+ *   实时告警 = 服务端实时判定产生的告警（可人工确认）
+ *
+ * 三种状态用颜色区分：
+ *   待确认 —— 琥珀色（需要人处理）
+ *   已确认 —— 灰蓝色（处理完了，淡出）
+ *   critical —— 红色（严重）
+ * ================================================================ */
+.alerts-panel{flex:.9}
+.alerts-panel .ws-panel-title{display:flex;align-items:center;gap:9px}
+/* 未确认数量徽标 —— 让用户一眼看到「有几件事要处理」 */
+.alert-badge{min-width:22px;height:22px;padding:0 7px;border-radius:11px;
+  background:#c2410c;color:#fff;font-size:13px;font-weight:700;line-height:22px;
+  text-align:center;box-shadow:0 0 10px rgba(194,65,12,.55)}
+.alert-row{padding:8px 10px;margin-bottom:8px;border-radius:6px;
+  border:1px solid rgba(194,65,12,.5);background:rgba(58,26,6,.36)}
+.alert-row.critical{border-color:rgba(220,38,38,.62);background:rgba(66,14,14,.38)}
+.alert-row.info{border-color:rgba(56,132,199,.5);background:rgba(10,34,56,.36)}
+/* 已确认 —— 降饱和度，让注意力回到未确认的那些 */
+.alert-row.acked{border-color:rgba(51,86,107,.55);background:rgba(9,22,32,.44);opacity:.72}
+.alert-head{display:flex;align-items:center;gap:8px;line-height:1.3}
+.alert-label{font-size:14px;font-weight:700;color:#ffc078;letter-spacing:.5px}
+.alert-row.critical .alert-label{color:#ff9a9a}
+.alert-row.info .alert-label{color:#8fd0ff}
+.alert-row.acked .alert-label{color:#8fb9cc}
+.alert-target{font-size:13px;color:#e6fbff;font-weight:600}
+/* 待确认 / 已确认 —— 状态标签 */
+.alert-state{margin-left:auto;font-size:12px;padding:1px 7px;border-radius:3px;
+  border:1px solid currentColor;white-space:nowrap}
+.alert-row:not(.acked) .alert-state{color:#ffc078}
+.alert-row.acked .alert-state{color:#6d8798}
+.alert-msg{margin-top:5px;font-size:13px;color:#bcd8e8;line-height:1.45}
+.alert-row.acked .alert-msg{color:#7e97a6}
+.alert-foot{display:flex;align-items:center;gap:10px;margin-top:7px}
+.alert-time{font-size:12px;color:#6d8798;font-variant-numeric:tabular-nums}
+/* 第 N 轮 —— 提示这是「恢复后再次超速」的新一轮 */
+.alert-round{font-size:12px;color:#c4a35a;border:1px solid rgba(196,163,90,.42);
+  border-radius:3px;padding:0 6px}
+.alert-ack{margin-left:auto;padding:3px 12px;font-size:13px;line-height:1.5}

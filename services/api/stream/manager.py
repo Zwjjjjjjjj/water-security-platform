@@ -227,6 +227,18 @@ class StreamManager:
                     self._observations_published += 1
                     if self._first_obs_at is None:
                         self._first_obs_at = time.time()
+                    # -- 告警判定 --
+                    #
+                    # 【为什么挂在观测发布路径上】
+                    # 告警必须由**服务端**判定：
+                    # 前端各自判定会出现「同一时刻不同浏览器看到不同告警」，
+                    # 而且前端可能没连上 → 告警漏发。
+                    #
+                    # 【为什么与 WS 解耦】
+                    # 这里不依赖任何 WebSocket 连接 ——
+                    # 没人连着时告警照样产生、照样落盘。
+                    # 前端连上来时用 `GET /api/alerts` 拉全量。
+                    self._run_alert_rules(obs, stream_id)
                 latency = (time.perf_counter() - t0) * 1000.0
                 self._latencies_ms.append(latency)
                 if len(self._latencies_ms) > 500:
@@ -252,6 +264,12 @@ class StreamManager:
                         source.reset()
                         self.clock.reset(0)
                         self._started_at = time.monotonic()
+                        # 【重建回放判定状态】
+                        # 回放时间轴归零 → 数据集时间会往回走。
+                        # 若不清引擎状态，`last_trigger_ms` 还留着上一轮的大时间戳，
+                        # 新一轮的 `elapsed` 变成负数 → 永远小于冷却期
+                        # → **这一轮再也不会触发告警**。
+                        self._reset_alert_state()
                         logger.info(
                             "回放一轮结束（本轮 %d 条观测），开始下一轮",
                             self._observations_published,
@@ -265,6 +283,48 @@ class StreamManager:
                         break
 
             self._stop.wait(step_ms / 1000.0)
+
+    def _flush_alerts(self) -> None:
+        """按节流间隔把告警的批量更新落盘。"""
+        try:
+            from ..alerts.service import alert_service
+
+            alert_service.store.maybe_flush()
+        except Exception as exc:  # pragma: no cover
+            logger.warning("告警批量落盘失败（已忽略）：%s", exc)
+
+    def _reset_alert_state(self) -> None:
+        """重建回放判定状态 —— 回放跳转/循环时调用。"""
+        try:
+            from ..alerts.service import alert_service
+
+            alert_service.engine.reset_replay_state()
+        except Exception as exc:  # pragma: no cover
+            logger.warning("告警状态重建失败（已忽略）：%s", exc)
+
+    # -- 告警 ---------------------------------------------------------------
+
+    def _run_alert_rules(self, obs: Observation, stream_id: str) -> None:
+        """跑一遍告警规则，把新产生的告警推给客户端。
+
+        【为什么用「尽力而为」而不是让异常冒泡】
+        告警是**辅助功能**，不该因为它出错就拖垮观测生产。
+        规则本身出错时记录日志、继续推观测 ——
+        观测是主线，告警是支线。
+        """
+        try:
+            from ..alerts.service import alert_service
+
+            engine = alert_service.engine
+            produced = engine.observe(obs)
+            for rec in produced:
+                self.publisher.publish(
+                    MsgType.ALERT,
+                    rec.to_dict(),
+                    stream_id,
+                )
+        except Exception as exc:  # pragma: no cover
+            logger.warning("告警判定失败（已忽略）：%s", exc)
 
     # -- tick ---------------------------------------------------------------
 
@@ -291,6 +351,12 @@ class StreamManager:
                 self.clock.advance()
                 self.publisher.publish_tick(self.clock.current_time_ms(), stream_id)
                 self._ticks_published += 1
+                # 批量落盘 `last_seen_ms` —— tick 是天然的节拍点
+                #
+                # 【为什么不放在观测线程里】
+                # 观测线程每秒要处理几千条，每条都调 `maybe_flush()`
+                # 会做无谓的时钟读取。tick 每秒一次，正好合适。
+                self._flush_alerts()
             except Exception as exc:  # pragma: no cover
                 logger.warning("tick 发布失败：%s", exc)
 

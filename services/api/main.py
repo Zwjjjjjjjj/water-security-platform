@@ -29,6 +29,7 @@ from .config import registry
 from .routers import snapshot, system
 from .stream import stream_manager
 from .stream.router import router as stream_router
+from .alerts.router import router as alerts_router
 
 logging.basicConfig(
     level=logging.INFO,
@@ -114,6 +115,23 @@ async def lifespan(app: FastAPI):
         ).start()
 
     yield
+    # ---------------------------------------------------------------------
+    # 关闭
+    # ---------------------------------------------------------------------
+    #
+    # 【为什么要 flush 告警】
+    # `last_seen_ms` 这类批量写是节流的（默认 2 s 一次）。
+    # 停机时若不 flush，最后几秒的更新会丢。
+    # 告警的**触发**和**确认**是即时落盘的（关键写），不会丢 ——
+    # 但心跳信息值得补上。
+    try:
+        from .alerts.service import alert_service
+
+        if alert_service.flush():
+            logger.info("告警数据已落盘")
+    except Exception as exc:  # pragma: no cover
+        logger.warning("告警落盘失败（已忽略）：%s", exc)
+
     logger.info("服务已关闭")
 
 
@@ -218,6 +236,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 app.include_router(system.router, prefix="/api")
 app.include_router(snapshot.router, prefix="/api")
 app.include_router(stream_router, prefix="/api")
+app.include_router(alerts_router, prefix="/api")
 
 
 @app.get("/", include_in_schema=False)

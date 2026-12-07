@@ -99,14 +99,88 @@
         <div v-if="!lastEvents.length" class="empty-state">暂无事件</div>
       </div>
     </section>
+
+    <!-- ===================================================================
+         告警（M7）—— 服务端判定的实时告警，带人工确认
+         ===================================================================
+         【为什么单独一个面板，不混进「事件提示」】
+         事件提示是 bundle 里的**静态事件**（回放数据自带）。
+         告警是**服务端实时判定**产生的，两者来源与生命周期都不同：
+         - 事件不可确认，告警必须能确认
+         - 事件不落盘，告警的确认状态要跨重启恢复
+         混在一起会让「哪些能点确认」变得不清楚。
+
+         【确认状态从哪来】
+         页面加载时用 `GET /api/alerts` 拉全量（含已确认），
+         之后由 WS 推 `alert` / `alert_ack` 增量更新。
+         所以刷新页面后确认状态还在 —— 那是后端落盘的结果。
+    -->
+    <section class="ws-panel alerts-panel">
+      <h2 class="ws-panel-title">
+        实时告警
+        <span v-if="alertStats.unacked" class="alert-badge">{{ alertStats.unacked }}</span>
+      </h2>
+      <div id="alerts" class="ws-panel-content">
+        <div v-for="a in alerts" :key="a.alert_id" class="alert-row" :class="[a.severity, { acked: a.acked }]">
+          <div class="alert-head">
+            <span class="alert-label">{{ a.label }}</span>
+            <span class="alert-target">{{ a.target_id }}</span>
+            <span class="alert-state">{{ a.acked ? '已确认' : '待确认' }}</span>
+          </div>
+          <div class="alert-msg">{{ a.message }}</div>
+          <div class="alert-foot">
+            <span class="alert-time">{{ formatTime(a.first_trigger_ms) }}</span>
+            <span v-if="a.trigger_count > 1" class="alert-round">第 {{ a.trigger_count }} 轮</span>
+            <button
+              v-if="!a.acked"
+              class="ws-button alert-ack"
+              :data-alert-ack="a.alert_id"
+              @click="onAck(a)"
+            >确认</button>
+            <button
+              v-else
+              class="ws-button alert-ack is-on"
+              :data-alert-ack="a.alert_id"
+              @click="onAck(a, false)"
+            >取消确认</button>
+          </div>
+        </div>
+        <div v-if="!alerts.length" class="empty-state">暂无告警</div>
+      </div>
+    </section>
 </template>
 
 <script setup lang='ts'>
 import { computed, watch } from 'vue'
 import { useWaterDemo } from '@/water-security/useWaterDemo'
+import { alertList, alertStats, confirmAlert } from '@/water-security/integration/stream-client'
 const { store, snapshot, seek, formatTime } = useWaterDemo()
 const current = computed(() => snapshot.value?.targets?.find((t: any) => t.global_track_id === store.selectedTargetId))
 const lastEvents = computed(() => (snapshot.value?.events || []).slice(-2).reverse())
+
+/**
+ * 告警列表 —— 直接用 stream-client 的 reactive 数组。
+ *
+ * 【为什么不在这里再包一层 computed】
+ * `alertList` 本身就是 reactive，模板里直接用就能响应。
+ * 再包一层反而多一次无谓的解包，还容易让人误以为要在这里做筛选。
+ */
+const alerts = alertList
+
+/**
+ * 确认告警。
+ *
+ * 【为什么失败要提示而不是静默】
+ * 确认失败可能是「告警已过期」（旧页面点了新一轮之前的告警）。
+ * 静默失败的话用户会以为确认成功，实际没生效 ——
+ * 界面在骗人。所以必须把后端的错误显示出来。
+ */
+async function onAck(a: any, acked = true) {
+  const ok = await confirmAlert(a.alert_id, acked)
+  if (!ok) {
+    window.alert('确认失败：该告警可能已过期（目标恢复后再次超速会开启新一轮告警）。')
+  }
+}
 
 /**
  * 「查看轨迹」—— 高亮当前选中目标的**完整航迹**。
