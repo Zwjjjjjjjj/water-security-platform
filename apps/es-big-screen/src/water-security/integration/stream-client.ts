@@ -134,13 +134,34 @@ export function handleStreamMessage(msg: ServerMessage): void {
 
   // -- 丢包检测 --
   //
-  // 【为什么只在 observation 上严格检查】
-  // seq 是**流内**递增的。不同类型的消息共用同一个序列，
-  // 所以只要检查「seq 是否连续」就能覆盖所有类型。
-  // 缺口出现 → 需要重新拉状态。
-  if (streamState.lastSeq >= 0 && env.seq !== streamState.lastSeq + 1) {
-    streamState.gapCount += 1
-    void resync()
+  // 【判定口径：只看「观测」消息】
+  //
+  // seq 是**流内**递增的，不同类型共用同一个序列。
+  // 但**不是每条消息都该期待 seq 连续**：
+  //
+  //   · observation —— 高频、密集，是流的主体
+  //   · tick        —— 每秒 1 条
+  //   · alert       —— 每次回放一轮才几条
+  //
+  // 之前对**所有**类型都检查 `seq == lastSeq + 1`，
+  // 结果一条 alert 就触发一次 resync ——
+  // 因为 alert 前面隔着成百上千条 observation，
+  // 它的 seq 自然是 lastSeq + N，绝不等于 lastSeq + 1。
+  //
+  // 实测后果：每分钟上千次 /api/snapshot + /api/alerts 全量拉取，
+  // 而这些 HTTP 响应与 WS 推送**互相竞态** ——
+  // 拉回来的快照可能比刚推来的告警更旧，
+  // 于是界面上的告警 ID 一直停在几轮之前，
+  // 点「确认」会被服务端判为「已过期」（HTTP 409）。
+  //
+  // 现在只对 observation 做严格连续性检查：
+  // 观测是密集流，中间真丢一条就说明数据有缺口，必须重拉；
+  // 而稀疏消息的 seq 跳跃是**正常**的。
+  if (env.type === 'observation') {
+    if (streamState.lastSeq >= 0 && env.seq !== streamState.lastSeq + 1) {
+      streamState.gapCount += 1
+      void resync()
+    }
   }
   if (env.seq > streamState.lastSeq) {
     streamState.lastSeq = env.seq
@@ -178,7 +199,7 @@ export function handleStreamMessage(msg: ServerMessage): void {
       // 【先移除被取代的旧告警】
       // 回放每 30 秒一轮，每轮同一目标都会产生一条新告警。
       // 服务端会把「这条新告警取代了哪些旧告警」一起推过来
-      // —— 客户端照单移除即可，不必自己猜该删哪条。
+      // —— 客户端照单移除即可，不必自己猜该删谁。
       //
       // 【为什么必须由服务端指定】
       // 客户端若按 (rule_id, target_id) 自己猜该删哪条，
@@ -189,6 +210,41 @@ export function handleStreamMessage(msg: ServerMessage): void {
         for (let i = alertList.length - 1; i >= 0; i -= 1) {
           if (gone.has(alertList[i].alert_id)) alertList.splice(i, 1)
         }
+      }
+      // 【按去重键清掉同键的旧告警】
+      //
+      // 【为什么不能只靠 superseded_alert_ids】
+      // 服务端的 `supersede_others` **会跳过已确认的记录** ——
+      // 已确认的是「用户处理过的历史」，不该被改写状态。
+      // 于是当一条告警被确认过之后，后续轮次的新告警推过来时，
+      // `superseded_alert_ids` 是空的（没有东西被取代）。
+      //
+      // 结果：客户端列表里会同时留着「已确认的旧那条」和「未确认的新那条」，
+      // 同一个目标出现两条 —— 实测 18 条里 T003 出现 4 次。
+      //
+      // 【这里的取舍】
+      // 服务端把「取代了谁」作为权威事实推过来，是为了防止客户端乱删。
+      // 但**同一去重键**的告警本来就只应有一条「当前有效」——
+      // 这是服务端 `AlertStore.find_by_key` 的既定语义。
+      // 所以这里按 (rule_id, target_id) 清理是安全的：
+      // 只删**同键**的，不碰别的目标的。
+      //
+      // 【为什么不清已确认的】
+      // 已确认的告警是用户处理过的记录，保留它有价值
+      // （「这个目标我确认过，但又在出问题」正是排查线索）。
+      // 所以这里只删「未确认的同键旧告警」——
+      // 它们才是「这条待办已经被新一轮取代了」的僵尸。
+      const stale: number[] = []
+      for (let i = 0; i < alertList.length; i += 1) {
+        const old = alertList[i]
+        if (old.alert_id === rec.alert_id) continue
+        if (old.acked) continue
+        if (old.rule_id === rec.rule_id && old.target_id === rec.target_id) {
+          stale.push(i)
+        }
+      }
+      for (let i = stale.length - 1; i >= 0; i -= 1) {
+        alertList.splice(stale[i], 1)
       }
       // 去重 —— 同一 ID 只保留一条
       // （seq 缺口重同步时可能收到重复推送）
@@ -239,13 +295,27 @@ export function refreshAlertStats(): void {
  * WS 只推**增量**（新产生的告警）。
  * 页面刷新后连接是新的，历史告警（包括已确认的）收不到。
  * 只有这个接口能恢复完整列表。
+ *
+ * 【为什么是「合并」而不是「整体替换」】
+ * HTTP 响应与 WS 推送**互相竞态**：
+ * 全量请求发出后、响应回来之前，WS 可能已经推来了更新的告警。
+ * 若整体替换，那条更新的告警就被旧快照覆盖掉了 ——
+ * 界面上的告警 ID 停在几轮之前，点「确认」会被判为已过期。
+ *
+ * 合并规则：
+ * · 服务端有的 ID → 以**服务端**为准（服务端是权威口径）
+ * · 本地有、服务端没有的 ID → 保留
+ *   （可能是 WS 刚推来的、还没被这次快照包含的更新）
  */
 export async function loadAlerts(dataset?: string): Promise<void> {
   try {
     const { fetchAlerts } = await import('./api-client')
     const res = await fetchAlerts(dataset)
-    // 整体替换 —— 服务端是权威口径
-    alertList.splice(0, alertList.length, ...(res.alerts || []))
+    const server = res.alerts || []
+    const serverIds = new Set(server.map((a: any) => a.alert_id))
+    // 本地有、服务端快照里没有的 —— 保留（可能是更晚的 WS 推送）
+    const localOnly = alertList.filter((a) => !serverIds.has(a.alert_id))
+    alertList.splice(0, alertList.length, ...server, ...localOnly)
     refreshAlertStats()
   } catch (e: any) {
     streamState.lastError = `告警加载失败：${e?.message || e}`

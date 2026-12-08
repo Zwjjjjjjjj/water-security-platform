@@ -254,3 +254,111 @@
 .alert-round{font-size:12px;color:#c4a35a;border:1px solid rgba(196,163,90,.42);
   border-radius:3px;padding:0 6px}
 .alert-ack{margin-left:auto;padding:3px 12px;font-size:13px;line-height:1.5}
+
+/* ================================================================
+ * 顶栏「未确认告警」入口 + 告警抽屉（M7 补充）
+ *
+ * 【为什么顶栏要常驻】
+ * 右侧栏只在「水面监视 / 水下监视」出现，
+ * 综合态势页看不到告警 —— 而「总览」最该看到待办。
+ * 顶栏是四个视图共用的位置。
+ * ================================================================ */
+.header-alert-btn{
+  position:absolute;right:196px;top:22px;height:44px;
+  display:flex;align-items:center;gap:9px;padding:0 16px;
+  border:1px solid #c2410c;border-radius:5px;
+  background:linear-gradient(#5a2a0c,#2a1408);color:#ffc078;
+  font-size:18px;letter-spacing:1px;white-space:nowrap;
+  transition:box-shadow .2s,border-color .2s;
+}
+.header-alert-btn svg{width:24px;height:24px;flex:0 0 auto}
+.header-alert-btn:hover{border-color:#fb923c;color:#ffd9a8}
+/* 打开状态 —— 保持高亮，让人知道抽屉是开着的 */
+.header-alert-btn.is-open{border-color:#fb923c;box-shadow:0 0 14px rgba(251,146,60,.4)}
+/* 有严重告警 —— 红色 + 脉冲，不用点开就知道「出事了」 */
+.header-alert-btn.has-critical{
+  border-color:#dc2626;color:#ffb4b4;
+  background:linear-gradient(#6b1414,#2a0a0a);
+  animation:ws-alert-pulse 1.5s ease-in-out infinite;
+}
+@keyframes ws-alert-pulse{
+  0%,100%{box-shadow:0 0 6px rgba(220,38,38,.45)}
+  50%{box-shadow:0 0 22px rgba(220,38,38,.9)}
+}
+.header-alert-count{
+  min-width:24px;height:24px;padding:0 7px;border-radius:12px;
+  background:#c2410c;color:#fff;font-size:14px;font-weight:700;
+  line-height:24px;text-align:center;
+}
+.header-alert-btn.has-critical .header-alert-count{background:#dc2626}
+
+/* ---- 抽屉 ---- */
+.alert-drawer-backdrop{
+  position:fixed;inset:0;z-index:60;
+  background:rgba(2,9,18,.55);
+  display:flex;justify-content:flex-end;
+}
+.alert-drawer{
+  width:520px;max-width:46vw;height:100%;
+  background:linear-gradient(#062136,#03111f);
+  border-left:1px solid #1f6d92;
+  box-shadow:-14px 0 44px rgba(0,0,0,.6);
+  display:flex;flex-direction:column;
+  animation:ws-drawer-in .22s ease-out;
+}
+@keyframes ws-drawer-in{from{transform:translateX(38px);opacity:.4}to{transform:none;opacity:1}}
+.alert-drawer-head{
+  display:flex;align-items:center;gap:12px;
+  padding:15px 18px;border-bottom:1px solid #14516f;
+}
+.alert-drawer-head h2{margin:0;font-size:23px;letter-spacing:2px;color:#d9f6ff}
+.alert-drawer-count{font-size:15px;color:#8fb9cc}
+.alert-drawer-count b{color:#ffc078;font-size:18px}
+.alert-drawer-close{
+  margin-left:auto;width:34px;height:34px;border-radius:5px;
+  border:1px solid #1f6d92;background:#06283c;color:#b3d4eb;font-size:17px;
+}
+.alert-drawer-close:hover{border-color:#39e9fb;color:#fff}
+/* 筛选标签 */
+.alert-drawer-tabs{display:flex;gap:8px;padding:12px 18px 0}
+.alert-drawer-tabs button{
+  padding:6px 14px;font-size:15px;border-radius:4px;
+  border:1px solid #1a5f80;background:#06283c;color:#8fb9cc;
+}
+.alert-drawer-tabs button b{margin-left:5px;color:#ffc078}
+.alert-drawer-tabs button.is-on{border-color:#39e9fb;color:#dffaff;background:#08405c}
+/* 列表 —— 可滚动 */
+.alert-drawer-list{flex:1 1 auto;overflow-y:auto;padding:14px 18px 20px}
+.alert-drawer-list::-webkit-scrollbar{width:8px}
+.alert-drawer-list::-webkit-scrollbar-thumb{background:#1c5e7d;border-radius:4px}
+/* 卡片 —— 列表只显示三要素：级别 / 目标 / 触发时间 */
+.alert-card{
+  border:1px solid rgba(194,65,12,.5);background:rgba(58,26,6,.34);
+  border-radius:6px;padding:11px 13px;margin-bottom:11px;
+}
+.alert-card.critical{border-color:rgba(220,38,38,.62);background:rgba(66,14,14,.36)}
+.alert-card.info{border-color:rgba(56,132,199,.5);background:rgba(10,34,56,.34)}
+.alert-card.acked{border-color:rgba(51,86,107,.55);background:rgba(9,22,32,.44);opacity:.74}
+.alert-card-head{display:flex;align-items:center;gap:10px;line-height:1.3}
+.alert-sev{
+  font-size:13px;font-weight:700;padding:1px 8px;border-radius:3px;
+  border:1px solid currentColor;color:#ffc078;
+}
+.alert-card.critical .alert-sev{color:#ff9a9a}
+.alert-card.info .alert-sev{color:#8fd0ff}
+.alert-card.acked .alert-sev{color:#8fb9cc}
+.alert-card-target{font-size:19px;font-weight:700;color:#e6fbff}
+.alert-card-time{font-size:14px;color:#6d8798;font-variant-numeric:tabular-nums}
+.alert-card .alert-state{margin-left:auto}
+.alert-card-msg{margin:7px 0 0;font-size:15px;color:#bcd8e8;line-height:1.5}
+.alert-card.acked .alert-card-msg{color:#7e97a6}
+.alert-card-actions{display:flex;align-items:center;gap:9px;margin-top:9px}
+.alert-card-actions button{padding:4px 13px;font-size:14px}
+.alert-card-actions .alert-ack{margin-left:auto}
+/* 详情 —— 排查信息（含「第 N 轮」）*/
+.alert-card-detail{
+  margin-top:9px;padding-top:9px;border-top:1px dashed rgba(45,110,145,.45);
+}
+.alert-card-detail dl{margin:0;display:grid;grid-template-columns:1fr 1fr;gap:6px 16px}
+.alert-card-detail dt{font-size:12px;color:#6d8798;margin-bottom:2px}
+.alert-card-detail dd{margin:0;font-size:13px;color:#cfe6f2;word-break:break-all}

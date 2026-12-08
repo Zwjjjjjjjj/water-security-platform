@@ -480,6 +480,12 @@ class StreamManager:
                 payload["superseded_alert_ids"] = [r.alert_id for r in superseded]
                 # 一并带上被取代者的轮次 —— 客户端可以显示「第 N 轮」
                 payload["trigger_count"] = rec.trigger_count
+            # 【为什么可能没有 superseded】
+            # `supersede_others` 会跳过**已确认**的记录 ——
+            # 已确认的是「用户处理过的历史」，不该被改写状态。
+            # 所以「上一轮已确认、本轮又触发」时，这里推的取代列表是空的。
+            # 客户端因此改用「去重键 (rule_id, target_id)」来清理同键的旧待办
+            # —— 见 `stream-client.ts` 里 `case 'alert'` 的说明。
             self.publisher.publish(MsgType.ALERT, payload, stream_id)
         except Exception as exc:  # pragma: no cover
             logger.warning("告警推送失败（已忽略）：%s", exc)

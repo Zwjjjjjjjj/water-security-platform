@@ -147,6 +147,13 @@
       </h2>
       <div id="alerts" class="ws-panel-content">
         <div v-for="a in alerts" :key="a.alert_id" class="alert-row" :class="[a.severity, { acked: a.acked }]">
+          <!--
+            列表三要素：级别 / 目标 / 触发时间。
+            「第 N 轮」收进详情 —— 它是**排查时**才要的信息，
+            放在列表里会跟级别和目标抢注意力。
+            轮次号保留在告警记录里（trigger_count），
+            抽屉的「详情」里能看。
+          -->
           <div class="alert-head">
             <span class="alert-label">{{ a.label }}</span>
             <span class="alert-target">{{ a.target_id }}</span>
@@ -155,7 +162,6 @@
           <div class="alert-msg">{{ a.message }}</div>
           <div class="alert-foot">
             <span class="alert-time">{{ formatTime(a.first_trigger_ms) }}</span>
-            <span v-if="a.trigger_count > 1" class="alert-round">第 {{ a.trigger_count }} 轮</span>
             <button
               v-if="!a.acked"
               class="ws-button alert-ack"
