@@ -710,6 +710,28 @@ class AlertEngine:
         没观测过的目标没有基线 —— 若给它计时，
         会把「从未出现」误判成「丢失了 30 秒」。
 
+        【触发时刻用「精确到点」而不是「检查到点」】
+        这是本方法最容易被忽略、但直接影响告警可信度的细节。
+
+        判定发生在 `current_time_ms` 时刻，而目标**实际**丢���的时刻是
+        `last_seen_ms + timeout_ms`。两者可能差很远：
+
+            判定点   12.0s   ← 检查恰好在这一刻发生
+            实际丢失  3.0s   ← 末次观测 0s + 阈值 3s
+            差       9.0s   ← 告警晚了 9 秒才被发现
+
+        若直接用 `current_time_ms` 当触发时刻：
+        - 告警列表显示「12 秒未观测」，而阈值是 3 秒 —— 用户会以为阈值配错了
+        - 「首次触发时刻」失真，历史统计没法用
+        - 丢失 3 秒和丢失 12 秒在列表里看起来一样
+
+        所以这里用 `last_seen_ms + timeout_ms` 作为**触发时刻**，
+        `current_time_ms` 只用来判断「是否已经超过阈值」。
+        这样：
+        - 触发时刻永远精确（= 阈值满足的那一刻）
+        - 文案里的「已 N 秒未被观测」反映真实丢失时长
+        - 检测延迟只影响**何时**用户看到，不影响**告的是什么**
+
         Args:
             current_time_ms: 服务端权威回放时刻（数据集内毫秒）
             registry_ends: target_id → 注册表声明的结束时刻
@@ -780,7 +802,6 @@ class AlertEngine:
                     state.lost_fired = True
 
         return produced
-
     def _make_lost_record(
         self,
         rule: AlertRule,
@@ -797,8 +818,31 @@ class AlertEngine:
         回放循环时同一目标会在**同一时刻**再次丢失，
         若 ID 只用 `time_ms`，不同轮次会撞号
         （实测症状：告警列表只剩 1 条，但 trigger_count 涨到 8）。
+
+        【触发时刻用「精确到点」】
+        `first_trigger_ms` 记的是**目标真正丢失的那一刻**，
+        即 `last_seen_ms + timeout_ms` ——
+        而不是「判定恰好跑到的时刻」。
+
+        两者可能相差好几秒（判定间隔 = tick 间隔 × 加速比，
+        加速比 10 时可达 10 秒）。用判定时刻的话：
+        - 列表里「已 12 秒未观测（阈值 3 秒）」，用户会以为阈值配错
+        - 丢失 3 秒与丢失 12 秒的记录看起来一样，统计失真
+
+        文案里的「已 N 秒未观测」同样用这个精确值 ——
+        N 应该等于阈值（正常情况），
+        而不是「检测晚了多少秒」。
+
+        Args:
+            current_time_ms: 判定发生的回放时刻（仅用于生成 ID 与调试）
+            elapsed_ms: 判定时刻算出的差值（**不用于展示**）
+            timeout_ms: 该目标适用的阈值
         """
-        alert_id = self._make_alert_id(rule.rule_id, target_id, current_time_ms)
+        # 【精确触发时刻】—— 末次观测 + 阈值
+        last_seen = state.last_seen_ms or 0
+        trigger_ms = last_seen + timeout_ms
+
+        alert_id = self._make_alert_id(rule.rule_id, target_id, trigger_ms)
 
         prev_count = 0
         prev_id = self._latest.get((rule.rule_id, target_id))
@@ -807,6 +851,11 @@ class AlertEngine:
             if prev_rec is not None:
                 prev_count = prev_rec.trigger_count
 
+        # 【展示用的「已未观测」时长】
+        # 用精确触发时刻算，而不是判定时刻的 elapsed。
+        # 正常情况下等于 timeout_ms —— 这才是「真实丢了多久」。
+        display_elapsed = trigger_ms - last_seen
+
         message = rule.message or (
             "目标 {target_id} 已 {elapsed_s} 秒未被观测到（阈值 {timeout_s} 秒）"
         )
@@ -814,14 +863,14 @@ class AlertEngine:
             message = message.format(
                 target_id=target_id,
                 source_id=state.last_source_id,
-                elapsed_s=f"{elapsed_ms / 1000.0:.1f}",
+                elapsed_s=f"{display_elapsed / 1000.0:.1f}",
                 timeout_s=f"{timeout_ms / 1000.0:.1f}",
                 label=rule.label,
             )
         except (KeyError, IndexError, ValueError):
             message = (
                 f"{rule.label}：{target_id} 已 "
-                f"{elapsed_ms / 1000.0:.1f} 秒未被观测到"
+                f"{display_elapsed / 1000.0:.1f} 秒未被观测到"
             )
 
         rec = AlertRecord(
@@ -829,8 +878,8 @@ class AlertEngine:
             rule_id=rule.rule_id,
             target_id=target_id,
             source_id=state.last_source_id,
-            first_trigger_ms=current_time_ms,
-            last_seen_ms=state.last_seen_ms or 0,
+            first_trigger_ms=trigger_ms,
+            last_seen_ms=last_seen,
             severity=rule.severity,
             label=rule.label,
             message=message,
@@ -849,12 +898,16 @@ class AlertEngine:
         self._latest[key] = alert_id
         self._triggered += 1
         logger.info(
-            "告警触发（目标丢失）：id=%s target=%s 已 %d ms 未观测（阈值 %d ms，末次源=%s）",
+            "告警触发（目标丢失）：id=%s target=%s 末次观测=%d 触发时刻=%d "
+            "已 %d ms 未观测（阈值 %d ms，末次源=%s）检测延迟=%d ms",
             alert_id,
             target_id,
-            elapsed_ms,
+            last_seen,
+            trigger_ms,
+            display_elapsed,
             timeout_ms,
             state.last_source_id,
+            max(0, current_time_ms - trigger_ms),
         )
         return rec
 

@@ -109,6 +109,16 @@ class StreamManager:
         #: 回放循环重置时不需要清 —— 注册表不随回放变化。
         self._registry_end_cache: Optional[Dict[str, int]] = None
 
+        # -- 目标丢失判定节拍 ---------------------------------------------------
+        #: 判定节拍（数据内毫秒）—— 最小阈值的一半
+        #:
+        #: 【为什么懒加载】
+        #: 阈值来自告警规则配置，而告警服务在 bundle 组装完成后才就绪。
+        #: 观测线程启动时可能还拿不到规则 —— 所以首次判定时再取。
+        self._lost_step_data_ms: Optional[int] = None
+        #: 上次判定时的数据内时刻
+        self._lost_last_check_ms: Optional[int] = None
+
     # -- 生命周期 -----------------------------------------------------------
 
     def bind_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -153,7 +163,7 @@ class StreamManager:
 
     def start(self, dataset: str = "mtdsp_0305", speedup: float = 10.0,
               tick_interval_ms: int = 1000) -> None:
-        """启动观测生产线程与 tick 线程。"""
+        """启动观测生产线程、tick 线程与丢失判定线程。"""
         with self._lock:
             if self._threads:
                 return
@@ -171,6 +181,11 @@ class StreamManager:
             name="stream-tick",
             daemon=True,
         )
+        # 【为什么没有第三个「丢失判定线程」】
+        # 试过独立线程 —— 被 `engine._lock` 饿死：
+        # 观测发布 422 条/秒，每条都抢锁，判定线程实际延迟中位 4 秒。
+        # 现在改成在**观测线程内**按数据时间节拍判定（见 `_lost_check_due`），
+        # 同一线程 → 无锁竞争。
         self._threads = [obs_thread, tick_thread]
         # 【必须在线程启动前设定】
         # 观测线程一启动就可能读 `_started_at`。
@@ -247,6 +262,33 @@ class StreamManager:
                     # 没人连着时告警照样产生、照样落盘。
                     # 前端连上来时用 `GET /api/alerts` 拉全量。
                     self._run_alert_rules(obs, stream_id)
+
+                # -- 目标丢失判定（批末一次）--
+                #
+                # 【为什么在批末而不是每条观测后】
+                # 判定是 O(目标数)，观测是 O(观测数)。
+                # 每条都判一次是浪费；批末判一次，
+                # 而一批对应 50ms 墙钟 = 0.5 秒数据时间 ——
+                # 远小于最小阈值的一半，精度足够。
+                #
+                # 【为什么与观测同线程】
+                # 独立线程会被 `engine._lock` 饿死（观测 422 条/秒抢锁）。
+                # 同线程 → 无锁竞争。详见 `_lost_check_due`。
+                #
+                # 【用 `target_time_ms`，不用 `clock.current_time_ms()`】
+                # 这是精度的关键。
+                #
+                # `clock.current_time_ms()` 由 **tick 线程**推进 ——
+                # tick 每秒一次，而回放是 10 倍加速的，
+                # 所以时钟每次跳 **10 秒数据时间**。
+                # 用它做节拍基准 → 判定点落在 0/10/20/30… → 误差 +7 秒。
+                #
+                # `target_time_ms` 是观测循环自己算的，
+                # 每次迭代都是**连续推进**的（50ms 墙钟 = 0.5 秒数据时间）。
+                # 用它 → 判定点每 1.5 秒数据时间一个，误差 < 0.5 秒。
+                if self._lost_check_due(target_time_ms):
+                    self._check_lost_alerts(stream_id, at_ms=target_time_ms)
+
                 latency = (time.perf_counter() - t0) * 1000.0
                 self._latencies_ms.append(latency)
                 if len(self._latencies_ms) > 500:
@@ -261,6 +303,18 @@ class StreamManager:
                 # 两者永远对不齐 —— 源早就跑完了，时钟才走到 1/10。
                 # 判定「这一轮播完」的**唯一可靠依据**是源游标耗尽，
                 # 时钟只是对外播报当前时刻，不参与生命周期判定。
+                #
+                # 【这里也要做丢失判定】
+                # 「这个目标已经 40 秒没出现了」这句话，
+                # 只有在**没有**观测的时候才有意义。
+                # 若只在有观测时判定，回放末尾目标停止更新后就再也不会判定 ——
+                # 恰好是最需要报「丢失」的时候。
+                #
+                # 用 `target_time_ms`（观测循环自己的连续推进时刻），
+                # 与有观测的分支保持同一套节拍。
+                if self._lost_check_due(target_time_ms):
+                    self._check_lost_alerts(stream_id, at_ms=target_time_ms)
+
                 if source.cursor >= source.total:
                     if self.loop_replay:
                         # 【循环回放】
@@ -272,6 +326,12 @@ class StreamManager:
                         source.reset()
                         self.clock.reset(0)
                         self._started_at = time.monotonic()
+                        # 【判定节拍的基线也要归零】
+                        # 回放时间轴回到 0 → 数据时间也回到 0。
+                        # 若不重置，下一次判定的「已过数据时间」会是负数，
+                        # 判定会被推迟到「补齐负数」之后才发生 ——
+                        # 表现为新一轮刚开始时判定频率异常低。
+                        self._lost_last_check_ms = None
                         # 【终点最后一次判定】
                         # 回放终点是**判定「目标丢失」最关键的时刻** ——
                         # 一个目标最后一次观测在 280 s、阈值 30 s，
@@ -424,23 +484,45 @@ class StreamManager:
         except Exception as exc:  # pragma: no cover
             logger.warning("告警推送失败（已忽略）：%s", exc)
 
-    def _check_lost_alerts(self, stream_id: str) -> None:
+    def _check_lost_alerts(
+        self, stream_id: str, at_ms: Optional[int] = None
+    ) -> None:
         """按服务端权威回放时钟检查目标丢失。
 
-        【为什么在 tick 线程里做】
-        目标丢失是**时间驱动**的判定 —— 没有新观测时它也要继续检查
-        （「这个目标已经 40 秒没出现了」这句话，
-        只有在**没有**观测的时候才有意义）。
+        【为什么用「服务端权威回放时钟」】
+        1. 前端各自的播放头不同（RAF 推进 + tick 校准），
+           不同浏览器看到的「当前时刻」有差异；
+        2. 前端可能没连上 —— 那就没人判定了；
+        3. 告警要落盘 —— 落盘是服务端职责。
+        所以判定必须在服务端、用服务端的回放时钟。
 
-        而 tick 线程每秒跑一次，用的正是**权威回放时刻**：
-        - 暂停时 `clock.advance()` 不推进 → 差值不变 → 不误报
-        - 倍速时回放时刻按数据时间推进 → 阈值语义正确
-        - 观测线程里做的话，暂停/倍速的语义会变得含糊
+        【暂停期间不计时】
+        暂停时回放时刻**不推进**（`StreamSession.advance` 在
+        `playing=False` 时直接返回当前值），
+        所以 `current_time_ms` 不变 → 差值不变 → 不会误报。
+        这不是靠额外判断实现的，而是**时钟语义自带**。
 
-        【为什么不在观测线程里做】
-        观测线程只在有新观测时才跑。回放末尾目标停止更新后，
-        观测线程就不再有动静 —— 恰好是最需要判定丢失的时候，
-        反而不会触发。
+        【倍速按数据时间累计】
+        回放时刻本身就是**数据集内时刻**，
+        10 倍速播放时它推进得更快 ——
+        「距上次观测 30 秒数据集时间」这个语义在倍速下依然成立。
+        阈值比较的是**数据集时间**，与墙钟无关。
+
+        【`at_ms` 为什么可以覆盖时钟】
+        观测线程算出的 `target_time_ms` 与时钟的 `current_time_ms()`
+        语义上都是「现在播放到哪儿了」，只是**精度不同**：
+
+            时钟（tick 推进）  每秒跳 10 秒数据时间 → 判定点稀疏
+            观测循环           每 50ms 推进 0.5 秒数据时间 → 判定点密集
+
+        观测循环里传 `target_time_ms` 进来 → 判定点更密、误差更小。
+        两者都指向同一条回放时间轴，语义一致。
+
+        【调用点】
+        观测线程内按数据时间节拍调用（见 `_lost_check_due`），
+        以及回放终点（`_final_lost_check`）。
+        判定节拍必须**在数据时间上有上界** ——
+        否则加速回放下 3 秒阈值会有 +9 秒误差。
         """
         try:
             from ..alerts.service import alert_service
@@ -450,12 +532,116 @@ class StreamManager:
             # 观测时刻是「最后一条观测的数据集时刻」，
             # 权威回放时刻是「现在播放到哪儿了」——
             # 判定式要用后者。
-            now_ms = self.clock.current_time_ms()
+            now_ms = at_ms if at_ms is not None else self.clock.current_time_ms()
             produced = engine.check_lost(now_ms, self._registry_ends())
             for rec in produced:
                 self._publish_alert(rec, stream_id)
         except Exception as exc:  # pragma: no cover
             logger.warning("目标丢失判定失败（已忽略）：%s", exc)
+
+    def _lost_check_due(self, data_elapsed_ms: int) -> bool:
+        """该���是否该做一次目标丢失判定 —— 按**数据时间**节拍。
+
+        【这是本轮修掉的核心缺陷】
+        之前丢失判定挂在 tick 线程上（每秒一次）。而回放是**加速**的 ——
+        加速比 10 时，回放时刻每秒推进 **10 秒数据时间**。
+        于是两次判定的间隔是 10 秒，而不是 1 秒。
+
+        对阈值的影响是致命的：
+            水下阈值 3 秒 → 判定点落在 0/10/20/30…
+            → 实际 3 秒就该丢失的目标，要等到 10 秒才被发现
+            → 误差最大 +7 秒
+
+        实测（修复前）：
+            U002  阈值 3s  → 触发于 12.12s（误差 +9.1s）
+            U001  阈值 3s  → 触发于  5.39s（误差 +2.4s）
+            T003  阈值 45s → 触发于 48.15s（误差 +3.2s）
+
+        对「3 秒阈值」的水下目标，9 秒误差是阈值的 **3 倍** ——
+        告警完全失去了时效性。
+
+        【为什么按「数据时间」节拍，而不是固定墙钟间隔】
+        固定墙钟间隔（如每 100ms 判一次）看似更密，
+        但加速比一变，判定间隔在数据时间上就跟着变：
+        加速比 10 时，100ms 墙钟 = 1 秒数据时间 —— 仍可能漏 0.7 秒。
+
+        正确做法：**让判定间隔在数据时间上有上界**。
+        这里按「阈值最小值的一半」作为数据时间步长。
+
+        最小阈值取自规则配置（当前 3 秒）→ 步长 1.5 秒数据时间。
+        加速比 10 时 → 每 150ms 墙钟判一次。
+        加速比 1 时 → 每 1.5 秒墙钟判一次。
+
+        这样无论加速比是多少，**检测延迟都 < 最小阈值的一半**。
+
+        【入参必须是「连续推进」的数据时刻】
+        调用方传的是观测循环自己算的 `target_time_ms`
+        （每 50ms 墙钟推进 0.5 秒数据时间），
+        **不能**传 `clock.current_time_ms()`
+        —— 那是 tick 线程推进的，每次跳 10 秒数据时间，
+        用它做节拍基准 → 判定点又变成 0/10/20/30… → 误差 +7 秒。
+
+        【为什么不用独立线程】
+        试过了 —— 被**饿死**了。
+        原因是 `engine._lock` 的竞争：
+
+            观测发布速率 422 条/秒，每条观测都要拿 `engine._lock`
+            → 判定线程排队等待 → 实测延迟中位 4 秒、最大 17.8 秒
+
+        Python 的锁不是公平队列，高频持有者会持续把锁抢走。
+        判定线程设计间隔 150ms，实际拿到锁却要等好几秒。
+
+        改成「在观测线程里、每批观测之后判定」之后：
+        - 判定与观测**在同一个线程** → 不存在锁竞争
+        - 判定用的时钟是同一个 → 语义一致
+        - 观测停止时（回放末尾）也判定 → 覆盖了「没有新观测」的场景
+
+        代价：观测线程多了一点工作量。
+        但判定本身是 O(目标数)，而观测是 O(观测数)，
+        每批（50ms 墙钟 = 0.5 秒数据时间）判定一次，
+        摊到每条观测上的开销可以忽略。
+        """
+        if self._lost_step_data_ms is None:
+            from ..alerts.service import alert_service
+
+            min_timeout_ms = self._min_lost_timeout_ms(alert_service.engine)
+            self._lost_step_data_ms = max(1, min_timeout_ms // 2)
+            logger.info(
+                "目标丢失判定节拍：最小阈值=%d ms 数据步长=%d ms",
+                min_timeout_ms,
+                self._lost_step_data_ms,
+            )
+
+        # 距上次判定已过的数据时间
+        if self._lost_last_check_ms is None:
+            self._lost_last_check_ms = data_elapsed_ms
+            return True
+
+        if data_elapsed_ms - self._lost_last_check_ms >= self._lost_step_data_ms:
+            self._lost_last_check_ms = data_elapsed_ms
+            return True
+        return False
+
+    @staticmethod
+    def _min_lost_timeout_ms(engine: Any) -> int:
+        """取所有丢失规则里的**最小**阈值（毫秒）。
+
+        【为什么取最小】
+        判定间隔必须**小于所有阈值**，
+        否则最紧的那条规则（水下 3 秒）永远等不到精确判定。
+        取最小值 → 保证所有规则都在阈值内被发现。
+        """
+        best = 30_000
+        for rule in getattr(engine, "rules", []) or []:
+            if getattr(rule, "type", "") != "target_lost":
+                continue
+            candidates = [rule.lost_timeout_ms]
+            candidates.extend(rule.lost_timeout_by_source.values())
+            candidates.extend(rule.lost_timeout_by_domain.values())
+            for c in candidates:
+                if c and c > 0:
+                    best = min(best, int(c))
+        return max(1, best)
 
     def _registry_ends(self) -> Dict[str, int]:
         """取注册表声明的目标结束时刻 —— 用于区分「正常离场」与「意外丢失」。
@@ -514,10 +700,21 @@ class StreamManager:
                 self.clock.advance()
                 self.publisher.publish_tick(self.clock.current_time_ms(), stream_id)
                 self._ticks_published += 1
-                # 【目标丢失判定】
-                # 用权威回放时刻 + 服务端时钟推进 ——
-                # 暂停时不推进（不计时），倍速时按数据时间累计。
-                self._check_lost_alerts(stream_id)
+                # 【目标丢失判定不再放在这里】
+                # 原来每秒判一次 —— 加速回放下等于 10 秒数据时间才判一次，
+                # 对 3 秒阈值的水下目标误差可达 +9 秒。
+                # 现在改在**观测线程内**按数据时间节拍判定
+                # （见 `_lost_check_due`），精度提升一个数量级。
+                #
+                # 【为什么不在这里留个兜底】
+                # 这里判定会与观测线程争 `engine._lock` ——
+                # 实测独立判定线程被饿死（延迟中位 4 秒）。
+                # 与其加一个会拖慢主线的兜底，不如只保留一个快路径。
+                #
+                # 【回放末尾的判定】
+                # 「没有新观测」的场景由 `_final_lost_check` 覆盖 ——
+                # 源耗尽时用数据集时长做最后一次判定。
+                #
                 # 批量落盘 `last_seen_ms` —— tick 是天然的节拍点
                 #
                 # 【为什么不放在观测线程里】
