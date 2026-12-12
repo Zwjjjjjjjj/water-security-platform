@@ -30,6 +30,10 @@ from association.associate import (  # noqa: E402
     associate_pair,
     load_candidates,
 )
+from association.calibration import (  # noqa: E402
+    get_calibration,
+    resolve_dataset_name,
+)
 from association.timebase import check_timebase  # noqa: E402
 
 
@@ -73,10 +77,52 @@ def main() -> int:
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--min-points", type=int, default=3)
     parser.add_argument("--no-reconstructed", action="store_true")
-    parser.add_argument("--optical-bias-deg", type=float, default=OPTICAL_BIAS_DEG)
-    parser.add_argument("--radar-bias-deg", type=float, default=RADAR_BIAS_DEG)
+    # -- 【标定入口统一】-------------------------------------------
+    # bias 默认值不再取模块常量，而是从 `calibration.json` 读。
+    # 显式传参仍可覆盖（用于消融对比），但**默认口径**与展示层一致。
+    parser.add_argument(
+        "--dataset",
+        default=None,
+        help="数据集名（决定读哪份 calibration.json）；默认自动推断",
+    )
+    parser.add_argument(
+        "--optical-bias-deg",
+        type=float,
+        default=None,
+        help="光电方位偏差（度）；默认取标定文件值",
+    )
+    parser.add_argument(
+        "--radar-bias-deg",
+        type=float,
+        default=None,
+        help="雷达方位偏差（度）；默认取标定文件值",
+    )
     parser.add_argument("--no-bias-correction", action="store_true")
     args = parser.parse_args()
+
+    # -- 解析标定 --------------------------------------------------
+    #
+    # 【为什么要在这里统一读标定】
+    # 关联层与展示层（`services/api/adapters/bundle_builder.py`）曾各用各的 bias：
+    #   · 关联层用 associate.py 的模块常量
+    #   · 展示层用 calibration.json
+    # 两套值让「前端画的坐标」和「前端显示的残差」不在同一坐标系 ——
+    # 界面上会出现「残差 27 m，但航迹对比图上两条线差了 150 m」。
+    #
+    # 现在关联层也读 calibration.json，两层共用同一套值。
+    dataset = resolve_dataset_name(args.dataset)
+    calib = get_calibration(dataset)
+    optical_bias = (
+        args.optical_bias_deg if args.optical_bias_deg is not None else calib.bias_for("optical")
+    )
+    radar_bias = (
+        args.radar_bias_deg if args.radar_bias_deg is not None else calib.bias_for("radar")
+    )
+    print(
+        f"[标定] dataset={dataset} optical={optical_bias:+.3f}° radar={radar_bias:+.3f}° "
+        f"来源={calib.source}",
+        file=sys.stderr,
+    )
 
     alignment_dir = args.alignment_dir
     out_dir = args.output_dir or os.path.join(
@@ -113,8 +159,8 @@ def main() -> int:
 
     results = {}
     assoc_kwargs = {
-        "optical_bias_deg": args.optical_bias_deg,
-        "radar_bias_deg": args.radar_bias_deg,
+        "optical_bias_deg": optical_bias,
+        "radar_bias_deg": radar_bias,
         "apply_bias_correction": not args.no_bias_correction,
     }
     for label, ta, tb, gate, m2o in [
@@ -166,9 +212,14 @@ def main() -> int:
             "radar_ais_m": GATE_RADAR_AIS_M,
             "optical_ais_m": GATE_OPTICAL_AIS_M,
             "radar_optical_m": GATE_RADAR_OPTICAL_M,
-            "optical_bias_deg": args.optical_bias_deg,
-            "radar_bias_deg": args.radar_bias_deg,
+            "optical_bias_deg": optical_bias,
+            "radar_bias_deg": radar_bias,
             "bias_correction_applied": not args.no_bias_correction,
+            # 【标定来源要落进产物】
+            # 事后复现时能立刻知道这份 CSV 是用哪份标定跑出来的，
+            # 不用再猜「是模块默认值还是标定值」。
+            "calibration_source": calib.source,
+            "dataset": dataset,
         },
         "note": "雷达侧只用纯测量点；评分前做显式系统差修正（光电/雷达ENU绕站心旋转，不改原航迹）；optical_ais与radar_optical允许B端多对一（Inf/TV双设备与重建碎片）；重建航迹无MMSI，MMSI精度只统计双端有MMSI的对。",
     }

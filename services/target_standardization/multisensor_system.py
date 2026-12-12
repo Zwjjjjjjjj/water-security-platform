@@ -20,6 +20,7 @@ import json
 import math
 import os
 import sys
+from typing import Optional
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
@@ -31,10 +32,12 @@ from association.associate import (  # noqa: E402
     GATE_OPTICAL_AIS_M,
     GATE_RADAR_AIS_M,
     GATE_RADAR_OPTICAL_M,
-    OPTICAL_BIAS_DEG,
-    RADAR_BIAS_DEG,
     associate_pair,
     load_candidates,
+)
+from association.calibration import (  # noqa: E402
+    get_calibration,
+    resolve_dataset_name,
 )
 from association.cdt_tracker import CdtTracker, load_detections  # noqa: E402
 from association.timebase import check_timebase  # noqa: E402
@@ -235,8 +238,18 @@ def _mmsi_of(track_id: str) -> str:
     return ""
 
 
-def run_associate(alignment_dir: str, output_dir: str, min_points: int = 3) -> dict:
+def run_associate(alignment_dir: str, output_dir: str, min_points: int = 3,
+                  dataset: Optional[str] = None) -> dict:
     os.makedirs(output_dir, exist_ok=True)
+    # -- 【标定入口统一】-----------------------------------------------
+    # bias 从 `calibration.json` 读，不再用 associate.py 的模块常量。
+    # 理由见 `association/calibration.py` 的模块文档：
+    # 关联层与展示层曾各用各的 bias，导致前端「坐标」与「残差」
+    # 不在同一坐标系（残差 27 m 但两条线差 150 m）。
+    _dataset = resolve_dataset_name(dataset)
+    _calib = get_calibration(_dataset)
+    _optical_bias = _calib.bias_for("optical")
+    _radar_bias = _calib.bias_for("radar")
     aligned_path = os.path.join(alignment_dir, "aligned_records.csv")
     timebase = {"comparable": None}
     if os.path.exists(aligned_path):
@@ -256,7 +269,7 @@ def run_associate(alignment_dir: str, output_dir: str, min_points: int = 3) -> d
     ]:
         accepted, rejected = associate_pair(
             ta, tb, gate_m=gate, allow_many_to_one=True,
-            optical_bias_deg=OPTICAL_BIAS_DEG, radar_bias_deg=RADAR_BIAS_DEG,
+            optical_bias_deg=_optical_bias, radar_bias_deg=_radar_bias,
             apply_bias_correction=True)
         results[label] = {"accepted": accepted, "rejected": rejected}
         for name, rows in [(f"{label}_accepted.csv", accepted), (f"{label}_rejected.csv", rejected)]:
@@ -288,8 +301,10 @@ def run_associate(alignment_dir: str, output_dir: str, min_points: int = 3) -> d
         "mmsi_evaluation": evals,
         "gates": {"radar_ais_m": GATE_RADAR_AIS_M, "optical_ais_m": GATE_OPTICAL_AIS_M,
                   "radar_optical_m": GATE_RADAR_OPTICAL_M,
-                  "optical_bias_deg": OPTICAL_BIAS_DEG, "radar_bias_deg": RADAR_BIAS_DEG,
-                  "bias_correction_applied": True},
+                  "optical_bias_deg": _optical_bias, "radar_bias_deg": _radar_bias,
+                  "bias_correction_applied": True,
+                  "calibration_source": _calib.source,
+                  "dataset": _dataset},
         "note": "雷达侧只用纯测量点；评分前显式系统差修正（光电/雷达ENU绕站心旋转）；"
                 "optical_ais与radar_optical允许B端多对一；重建航迹无MMSI。",
     }

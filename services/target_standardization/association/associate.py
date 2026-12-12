@@ -87,10 +87,29 @@ GATE_COURSE_DEG = 15.0
 GATE_SPEED_MPS = 3.0
 
 #: 系统差修正默认值（方位偏差 = 实测 − 真值，度）。
-#: 光电约 +5.5°（03-05 为 +5.68°、03-12 为 +5.44°，跨数据集极差仅 0.24°，
-#: 设备级常量）；雷达 CDT 约 −2.4°（03-05 稳定 −2.404°±0.200°）。
-#: 修正只旋转评分用 ENU（绕站心/原点），不改原航迹。
-OPTICAL_BIAS_DEG = 5.5
+#:
+#: 【这两个常量现在只是「无标定文件时的最后兜底」】
+#: 正常路径下，`run_associate.py` / `multisensor_system.py` 会从
+#: `calibration.json` 读标定值传进来（见 `association/calibration.py`）。
+#:
+#: 【为什么要改掉原来的「模块常量即事实」】
+#: 原来这两个值写死在模块里，且被当成权威：
+#:   · 关联层用它们评分 → 产出 accepted CSV 的 `median_m`
+#:   · 展示层（`bundle_builder.py`）却用 `calibration.json` 的另一套值
+#: 两套值让「画出来的坐标」和「显示的残差」不在同一坐标系，
+#: 界面上会出现「残差 27 m 但两条线差 150 m」的自相矛盾。
+#:
+#: 现在的分工：
+#:   · **标定文件是唯一事实源** —— 关联层与展示层都读它
+#:   · 这两个常量退化为兜底，且与 `calibration.py` 的 FALLBACK 保持一致
+#:
+#: 取值依据（`scripts/verify_radar_bias_independent.py` 独立复核，
+#: 绕开本模块直接从原始航迹 CSV 复算）：
+#:   radar:413203610 ↔ ais:413203610 中位残差
+#:     −2.4° → 25.0 m；−2.038° → 34.5 m；−1.259° → 82.8 m；0.0° → 166.1 m
+#:   optical:optical_det_1@TV ↔ ais:413203610 中位残差
+#:     5.28° → 7.9 m；5.44° → 12.7 m；5.5° → 16.1 m；5.681° → 27.5 m
+OPTICAL_BIAS_DEG = 5.28
 RADAR_BIAS_DEG = -2.4
 
 

@@ -3,14 +3,19 @@
   "time_base_epoch_s": 1741170938.0,
   "bias_deg": {
     "optical": 5.28,
-    "radar": 0.0,
+    "radar": -2.4,
     "ais": 0.0,
     "sonar": 0.0
   },
   "evidence": {
-    "optical": "恒定设备级方位零点偏差（03-05 +5.681°、03-12 +5.439°，跨数据集极差 0.2417° < 0.5° 判据）→ 可全局补偿；本数据集实测 +5.28°",
-    "radar": "偏差非恒定（03-05 -2.038°、03-12 -1.259°，极差 0.779° > 0.5° 判据）→ 不可全局补偿",
+    "optical": "设备级常量方位零点偏差（03-05 +5.681°、03-12 +5.439°，跨数据集极差 0.2417° < 0.5° 判据）→ 可全局补偿。本数据集实测最优 +5.28°：optical:optical_det_1@TV ↔ ais:413203610 中位残差 7.9m（5.0°→21.2m，5.44°→12.7m，5.5°→16.1m，5.681°→27.5m）；optical:413203610@Inf ↔ ais:413203610 残差 5.1m（5.5°→14.9m）。",
+    "radar": "取本数据集实测最优 −2.4°（03-05 稳定 −2.404°±0.200°）。跨数据集非严格常量（03-12 −1.259°，σ=2.002°），但 0.0 已被实测证伪而非「未知」：radar:413203610 ↔ ais:413203610 中位残差 −2.4°→25.0m、−2.038°→34.5m、−1.259°→82.8m、0.0°→166.1m。物理来源：CDT 极坐标参考点比 AIS 极坐标参考点偏东约 159m，3.9km 处对应约 2.4° 方位差（radar_cutdata_adapter.py 第 8 条）。几何来源，非拟合值。",
     "ais": "无自身方位零点偏差",
     "sonar": "水下域暂未接入，默认不补偿"
+  },
+  "notes": {
+    "single_source_of_truth": "本文件是关联层与展示层共用的唯一标定真值源。关联层入口 target_standardization/run_associate.py 与 multisensor_system.py 均从本文件读取 bias；展示层 services/api/adapters/bundle_builder.py 同样读取本文件。两层必须用同一套值，否则前端会同时看到「展示口径的坐标」和「关联口径的残差」，二者不在同一坐标系。",
+    "verification": "复核脚本 scripts/verify_radar_bias_independent.py（绕开关联模块、从原始航迹 CSV 独立复算）与 scripts/diagnose_bias_layer_mismatch.py（量化两层口径差）。",
+    "regression": "重跑关联后须重新生成 pair_dt（accepted 集合变化会影响 dt 汇总），并跑 verify_contract_roundtrip.py / verify_m6.py。"
   }
 }
