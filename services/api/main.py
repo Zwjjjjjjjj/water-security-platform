@@ -26,7 +26,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 
 from .adapters.bundle_builder import build_bundle
 from .config import registry
-from .routers import snapshot, system
+from .routers import quality, snapshot, system
 from .stream import stream_manager
 from .stream.router import router as stream_router
 from .alerts.router import router as alerts_router
@@ -235,6 +235,7 @@ app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
 # ---------------------------------------------------------------------------
 app.include_router(system.router, prefix="/api")
 app.include_router(snapshot.router, prefix="/api")
+app.include_router(quality.router, prefix="/api")
 app.include_router(stream_router, prefix="/api")
 app.include_router(alerts_router, prefix="/api")
 

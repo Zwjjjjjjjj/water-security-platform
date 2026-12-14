@@ -480,12 +480,21 @@ class StreamManager:
                 payload["superseded_alert_ids"] = [r.alert_id for r in superseded]
                 # 一并带上被取代者的轮次 —— 客户端可以显示「第 N 轮」
                 payload["trigger_count"] = rec.trigger_count
-            # 【为什么可能没有 superseded】
-            # `supersede_others` 会跳过**已确认**的记录 ——
-            # 已确认的是「用户处理过的历史」，不该被改写状态。
-            # 所以「上一轮已确认、本轮又触发」时，这里推的取代列表是空的。
-            # 客户端因此改用「去重键 (rule_id, target_id)」来清理同键的旧待办
-            # —— 见 `stream-client.ts` 里 `case 'alert'` 的说明。
+            # 【服务端显式声明「同键旧待办已失效」】
+            #
+            # 【为什么不能只靠 superseded_alert_ids】
+            # `supersede_others` 会跳过**已确认**的记录（那是处理过的历史）。
+            # 于是「上一轮已确认、本轮又触发」时，取代列表是空的，
+            # 客户端只能自己按 (rule_id, target_id) 去猜该清哪条 ——
+            # 而这正是之前 T003 在列表里出现 4 次的原因：
+            # 客户端既不敢删已确认的，又不知道哪条才是「当前待办」。
+            #
+            # 现在由服务端直接给出**当前有效的 alert_id**：
+            # 同键下除了它自己，其余未确认记录都已是历史。
+            # 客户端只执行、不判断。
+            current = alert_service.store.find_by_key(rec.rule_id, rec.target_id)
+            if current is not None:
+                payload["current_alert_id"] = current.alert_id
             self.publisher.publish(MsgType.ALERT, payload, stream_id)
         except Exception as exc:  # pragma: no cover
             logger.warning("告警推送失败（已忽略）：%s", exc)

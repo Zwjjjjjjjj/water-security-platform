@@ -194,7 +194,10 @@ export function handleStreamMessage(msg: ServerMessage): void {
     }
     case 'alert': {
       // M7：服务端判定出的新告警 —— 追加到列表
-      const rec = env.data as AlertRecord & { superseded_alert_ids?: string[] }
+      const rec = env.data as AlertRecord & {
+        superseded_alert_ids?: string[]
+        current_alert_id?: string
+      }
       if (!rec || !rec.alert_id) break
       // 【先移除被取代的旧告警】
       // 回放每 30 秒一轮，每轮同一目标都会产生一条新告警。
@@ -211,40 +214,37 @@ export function handleStreamMessage(msg: ServerMessage): void {
           if (gone.has(alertList[i].alert_id)) alertList.splice(i, 1)
         }
       }
-      // 【按去重键清掉同键的旧告警】
+      // 【按服务端给出的「当前有效 ID」清掉同键僵尸】
       //
       // 【为什么不能只靠 superseded_alert_ids】
-      // 服务端的 `supersede_others` **会跳过已确认的记录** ——
-      // 已确认的是「用户处理过的历史」，不该被改写状态。
-      // 于是当一条告警被确认过之后，后续轮次的新告警推过来时，
-      // `superseded_alert_ids` 是空的（没有东西被取代）。
+      // 服务端的 `supersede_others` 会跳过已确认的记录
+      // （那是用户处理过的历史）。所以「上一轮已确认、本轮又触发」时，
+      // 取代列表是空的。
       //
-      // 结果：客户端列表里会同时留着「已确认的旧那条」和「未确认的新那条」，
-      // 同一个目标出现两条 —— 实测 18 条里 T003 出现 4 次。
+      // 【为什么不再由客户端按去重键判断】
+      // 之前客户端自己按 (rule_id, target_id) 清理未确认的旧告警，
+      // 但「哪条才是当前有效」本应由服务端决定：
+      // 客户端既不知道已确认记录的取舍语义，也可能同时显示着别处的旧记录。
+      // 现在服务端随每条新告警推送 `current_alert_id`（同键最新一条），
+      // 客户端只执行：同键下不是它的未确认记录，一律是历史。
       //
-      // 【这里的取舍】
-      // 服务端把「取代了谁」作为权威事实推过来，是为了防止客户端乱删。
-      // 但**同一去重键**的告警本来就只应有一条「当前有效」——
-      // 这是服务端 `AlertStore.find_by_key` 的既定语义。
-      // 所以这里按 (rule_id, target_id) 清理是安全的：
-      // 只删**同键**的，不碰别的目标的。
-      //
-      // 【为什么不清已确认的】
+      // 【已确认的为什么不删】
       // 已确认的告警是用户处理过的记录，保留它有价值
       // （「这个目标我确认过，但又在出问题」正是排查线索）。
-      // 所以这里只删「未确认的同键旧告警」——
-      // 它们才是「这条待办已经被新一轮取代了」的僵尸。
-      const stale: number[] = []
-      for (let i = 0; i < alertList.length; i += 1) {
-        const old = alertList[i]
-        if (old.alert_id === rec.alert_id) continue
-        if (old.acked) continue
-        if (old.rule_id === rec.rule_id && old.target_id === rec.target_id) {
-          stale.push(i)
+      const currentId = rec.current_alert_id
+      if (currentId) {
+        const stale: number[] = []
+        for (let i = 0; i < alertList.length; i += 1) {
+          const old = alertList[i]
+          if (old.alert_id === currentId) continue
+          if (old.acked) continue
+          if (old.rule_id === rec.rule_id && old.target_id === rec.target_id) {
+            stale.push(i)
+          }
         }
-      }
-      for (let i = stale.length - 1; i >= 0; i -= 1) {
-        alertList.splice(stale[i], 1)
+        for (let i = stale.length - 1; i >= 0; i -= 1) {
+          alertList.splice(stale[i], 1)
+        }
       }
       // 去重 —— 同一 ID 只保留一条
       // （seq 缺口重同步时可能收到重复推送）
