@@ -1,0 +1,110 @@
+# CI —— 水域安防数字孪生平台
+#
+# 【为什么直接用现有脚本】
+# 仓库里已有 8 个 `scripts/verify_*.py` / `check_*.py` 验收脚本，
+# 每个都能**自起后端临时实例**（临时端口，不碰开发中的服务）。
+# 所以 CI 不需要另写一套测试逻辑，只是把它们串起来。
+#
+# 【两组】
+#   契约组  —— 纯静态/离线校验，最快，先跑（失败能最快定位）
+#   验收组  —— 会起后端实例，覆盖关联 / 识别 / 告警 / 流式
+#   前端组  —— 类型检查 + 构建
+#
+# 【数据】
+# 验收脚本需要 `config/datasets/mtdsp_0305` 与
+# `services/target_standardization/data` 下的样例数据 —— 这些已随仓库提交，
+# checkout 即可，无需额外下载。
+name: CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+    branches: [main]
+
+# 同一分支的新推送取消旧运行，避免排队浪费
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 统一注入，脚本与后端都按这两个变量找路径
+  PYTHONPATH: ${{ github.workspace }}/services
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  # ── 1. 契约 ────────────────────────────────────────────────
+  # 三方同步（JSON Schema ↔ Pydantic ↔ TypeScript）与往返无损。
+  # 不依赖后端进程，最快给出反馈。
+  contract:
+    name: 契约（同步 + 往返）
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: pip install -r services/api/requirements.txt
+
+      - name: 契约三方同步
+        run: python scripts/check_contract_sync.py
+
+      - name: 契约往返（后端产物 → 契约 → 前端结构）
+        run: python scripts/verify_contract_roundtrip.py
+
+  # ── 2. 验收 ───────────────────────────────────────────────
+  # 每个脚本自起后端临时实例，互不抢端口。
+  acceptance:
+    name: 验收（${{ matrix.script }}）
+    runs-on: ubuntu-latest
+    strategy:
+      # 一个失败不取消其它 —— 一次看全所有问题
+      fail-fast: false
+      matrix:
+        include:
+          - script: verify_m6.py
+          - script: verify_alerts.py
+          - script: verify_stream.py
+          - script: verify_contract_roundtrip.py
+          - script: test_lost_rule.py
+          - script: test_supersede.py
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: pip install -r services/api/requirements.txt
+
+      - name: 运行 ${{ matrix.script }}
+        run: python scripts/${{ matrix.script }}
+
+  # ── 3. 前端 ──────────────────────────────────────────────
+  frontend:
+    name: 前端（类型检查 + 构建）
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/es-big-screen
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/es-big-screen/package-lock.json
+
+      # `npm ci` 严格按 lockfile 安装，保证与本地一致
+      - name: 安装依赖
+        run: npm ci
+
+      # package.json 的 build = `vue-tsc && vite build`
+      # 一条命令同时覆盖类型检查与产物构建
+      - name: 类型检查 + 构建
+        run: npm run build

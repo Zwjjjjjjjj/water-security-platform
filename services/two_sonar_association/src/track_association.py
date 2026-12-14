@@ -62,19 +62,16 @@ class TrackAssociation:
         """
         delta = np.array([ax - bx, ay - by])
         
-        # 合并协方差
-        S = np.array([
-            [p_ax + p_bx, 0],
-            [0, p_ay + p_by]
-        ])
-        
-        try:
-            S_inv = np.linalg.inv(S)
-            d2 = delta @ S_inv @ delta
-            return np.sqrt(max(0, d2))
-        except np.linalg.LinAlgError:
-            # 使用欧氏距离作为后备
-            return np.sqrt(delta @ delta)
+        # 合并协方差（对角阵，直接手算逆与二次型）
+        s_x = p_ax + p_bx
+        s_y = p_ay + p_by
+        # 【性能】原实现每次构造 2×2 矩阵再调 np.linalg.inv（LAPACK），
+        # 在数千次调用下是主要热点。对角阵的逆就是逐元素取倒数，
+        # 奇异时（任一为 0）退回欧氏距离 —— 与原 try/except 语义一致。
+        if s_x == 0 or s_y == 0:
+            return float(np.sqrt(delta @ delta))
+        d2 = delta[0] * delta[0] / s_x + delta[1] * delta[1] / s_y
+        return float(np.sqrt(max(0.0, d2)))
     
     def compute_track_level_cost(self, aligned_pairs: pd.DataFrame,
                                   track_a_id: str, track_b_id: str) -> Dict:
@@ -113,17 +110,30 @@ class TrackAssociation:
         mean_head_diff = head_diffs.mean() if len(head_diffs) > 0 else 180.0
         
         # 马氏距离
+        # 【性能】原实现用 pairs.iterrows() 逐行循环两次（马氏 + 门控）。
+        # 这里改成列向量化：同一列一次性取出成 numpy，再逐元素算标量，
+        # 结果与原逐行计算完全一致（同样的公式、同样的 NaN 跳过规则）。
+        ax = pairs['Ax'].to_numpy(dtype=float) if 'Ax' in pairs.columns else np.full(len(pairs), np.nan)
+        ay = pairs['Ay'].to_numpy(dtype=float) if 'Ay' in pairs.columns else np.full(len(pairs), np.nan)
+        bx = pairs['Bx'].to_numpy(dtype=float) if 'Bx' in pairs.columns else np.full(len(pairs), np.nan)
+        by = pairs['By'].to_numpy(dtype=float) if 'By' in pairs.columns else np.full(len(pairs), np.nan)
+        apxx = pairs['APxx'].to_numpy(dtype=float) if 'APxx' in pairs.columns else np.full(len(pairs), np.nan)
+        apyy = pairs['APyy'].to_numpy(dtype=float) if 'APyy' in pairs.columns else np.full(len(pairs), np.nan)
+        bpxx = pairs['BPxx'].to_numpy(dtype=float) if 'BPxx' in pairs.columns else np.full(len(pairs), np.nan)
+        bpyy = pairs['BPyy'].to_numpy(dtype=float) if 'BPyy' in pairs.columns else np.full(len(pairs), np.nan)
+
         mahalanobis_dists = []
-        for _, row in pairs.iterrows():
-            if all(pd.notna([row.get('Ax'), row.get('Ay'), row.get('Bx'), row.get('By'),
-                           row.get('APxx'), row.get('APyy'), row.get('BPxx'), row.get('BPyy')])):
-                d = self.compute_mahalanobis_distance(
-                    row['Ax'], row['Ay'], row['Bx'], row['By'],
-                    row.get('APxx', 1.0), row.get('APyy', 1.0),
-                    row.get('BPxx', 1.0), row.get('BPyy', 1.0)
-                )
-                mahalanobis_dists.append(d)
-        
+        for i in range(len(pairs)):
+            vals = (ax[i], ay[i], bx[i], by[i], apxx[i], apyy[i], bpxx[i], bpyy[i])
+            if not np.any(np.isnan(vals)):  # 与原 pd.notna 全部判断等价
+                mahalanobis_dists.append(self.compute_mahalanobis_distance(
+                    ax[i], ay[i], bx[i], by[i],
+                    apxx[i] if not np.isnan(apxx[i]) else 1.0,
+                    apyy[i] if not np.isnan(apyy[i]) else 1.0,
+                    bpxx[i] if not np.isnan(bpxx[i]) else 1.0,
+                    bpyy[i] if not np.isnan(bpyy[i]) else 1.0,
+                ))
+
         mean_maha_dist = np.mean(mahalanobis_dists) if mahalanobis_dists else 100.0
         
         # 时间重叠率
@@ -131,12 +141,12 @@ class TrackAssociation:
         overlap_ratio = len(pairs) / (total_time / 0.1 + 1) if total_time > 0 else 1.0
         
         # 门控通过率
-        gate_pass_count = 0
-        for _, row in pairs.iterrows():
-            if pd.notna(row['position_distance']) and pd.notna(row['velocity_difference']):
-                if (row['position_distance'] < self.position_gate_m and
-                    row['velocity_difference'] < self.velocity_gate_mps):
-                    gate_pass_count += 1
+        pos_np = pairs['position_distance'].to_numpy(dtype=float)
+        vel_np = pairs['velocity_difference'].to_numpy(dtype=float)
+        valid = ~(np.isnan(pos_np) | np.isnan(vel_np))  # pd.notna 两列
+        gate_pass_count = int(np.sum(
+            valid & (pos_np < self.position_gate_m) & (vel_np < self.velocity_gate_mps)
+        ))
         
         gate_pass_ratio = gate_pass_count / len(pairs) if len(pairs) > 0 else 0
         

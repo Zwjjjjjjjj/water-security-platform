@@ -367,11 +367,22 @@ def case_b(backend: Backend) -> bool:
     if seqs1[:common] == seqs2[:common]:
         ok(f"两个客户端序列完全一致（前 {common} 条）")
     else:
-        overlap = len(set(seqs1) & set(seqs2))
-        info(f"前缀不完全一致，seq 集合重叠 {overlap}/{common}")
-        if overlap / max(common, 1) < 0.9:
-            bad("两个客户端看到的序列差异过大")
+        # 【为什么按共同 seq 窗口比较，而不是比较前缀】
+        # 两个客户端是**先后**连接的（握手间隔几十到上百毫秒）。
+        # 10× 回放下每秒约 400 条观测，后连的客户端天然会落后一段，
+        # 所以「前缀逐条相等」对实时流并不成立 —— 这是测试的假设问题，
+        # 不是流的问题。真正的不变量是：
+        # 在两边都覆盖到的 seq 区间内，看到的观测集合必须完全相同。
+        lo = max(seqs1[0], seqs2[0])
+        hi = min(seqs1[-1], seqs2[-1])
+        w1 = {x for x in seqs1 if lo <= x <= hi}
+        w2 = {x for x in seqs2 if lo <= x <= hi}
+        overlap = len(w1 & w2)
+        info(f"前缀不完全一致（连接有先后），共同窗口 [{lo},{hi}] 集合重叠 {overlap}/{max(len(w1), len(w2))}")
+        if not w1 or not w2 or w1 != w2:
+            bad("共同窗口内两个客户端的观测集合不一致")
             return False
+        ok(f"共同窗口内观测集合完全一致（{len(w1)} 条）")
 
     return inc1 and inc2
 

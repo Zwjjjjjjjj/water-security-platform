@@ -70,6 +70,11 @@ class NWayAligner:
         tracks_by_sensor: {sensor_id: tracks_df}
             tracks_df 必需列: timestamp, track_id, x, y, vx, vy, Pxx, Pyy
                             可选列: measurement_available (默认 True)
+
+        【性能】原实现三层循环里每格都做 `df[df['track_id'] == tid]`
+        全表布尔过滤 + `iloc` 逐行取数，N 大时是 O(时刻 × 传感器 × 航迹 × 点数)。
+        这里先按航迹把每路切一次成 numpy 数组，循环内只做数组最近邻，
+        语义与原实现完全一致（同样的最近邻、同样的 max_time_gap_s 判据）。
         """
         if not tracks_by_sensor:
             return pd.DataFrame()
@@ -82,25 +87,46 @@ class NWayAligner:
         t_max = anchor_df['timestamp'].max()
         common_times = np.arange(t_min, t_max, self.dt)
 
+        # -- 预切分：每个 (传感器, 航迹) 只做一次过滤 --
+        # 值的列统一转 float，measurement_available 转 bool。
+        prepared: List[tuple] = []
+        for sensor_id, df in tracks_by_sensor.items():
+            has_meas_col = 'measurement_available' in df.columns
+            for tid, track_df in df.groupby('track_id', sort=False):
+                ts = np.asarray(track_df['timestamp'].values, dtype=float)
+                if len(ts) == 0:
+                    continue
+                prepared.append((
+                    sensor_id, tid, ts,
+                    np.asarray(track_df['x'].values, dtype=float),
+                    np.asarray(track_df['y'].values, dtype=float),
+                    np.asarray(track_df['vx'].values, dtype=float),
+                    np.asarray(track_df['vy'].values, dtype=float),
+                    np.asarray(track_df['Pxx'].values, dtype=float),
+                    np.asarray(track_df['Pyy'].values, dtype=float),
+                    (np.asarray(track_df['measurement_available'].values, dtype=bool)
+                     if has_meas_col else None),
+                ))
+
+        max_gap = self.max_time_gap_s
         rows: List[dict] = []
         for t in common_times:
-            for sensor_id, df in tracks_by_sensor.items():
-                for tid in df['track_id'].unique():
-                    track_df = df[df['track_id'] == tid]
-                    s = self._state_at(track_df, t)
-                    if s is None:
-                        continue
-                    rows.append({
-                        'timestamp': t,
-                        'sensor_id': sensor_id,
-                        'track_id': tid,
-                        'x': s['x'], 'y': s['y'],
-                        'vx': s['vx'], 'vy': s['vy'],
-                        'Pxx': s['Pxx'], 'Pyy': s['Pyy'],
-                        'has_meas': s['has_meas'],
-                        't_local': s['t_local'],
-                        'time_gap_s': s['time_gap_s'],
-                    })
+            for (sensor_id, tid, ts, xs, ys, vxs, vys, pxxs, pyys, meas) in prepared:
+                idx = int(np.argmin(np.abs(ts - t)))
+                dt = abs(ts[idx] - t)
+                if dt > max_gap:
+                    continue
+                rows.append({
+                    'timestamp': t,
+                    'sensor_id': sensor_id,
+                    'track_id': tid,
+                    'x': float(xs[idx]), 'y': float(ys[idx]),
+                    'vx': float(vxs[idx]), 'vy': float(vys[idx]),
+                    'Pxx': float(pxxs[idx]), 'Pyy': float(pyys[idx]),
+                    'has_meas': bool(meas[idx]) if meas is not None else True,
+                    't_local': float(ts[idx]),
+                    'time_gap_s': float(dt),
+                })
 
         if not rows:
             return pd.DataFrame()
