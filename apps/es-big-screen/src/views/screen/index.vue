@@ -114,6 +114,18 @@
             </svg>
           </button>
 
+          <!-- 实时 / 离线模式切换 -->
+          <button
+            id="offline-mode"
+            class="ws-button playbar-offline"
+            :class="{ 'is-on': streamState.status === 'offline' }"
+            :aria-pressed="streamState.status === 'offline'"
+            :title="streamState.status === 'offline' ? '当前为离线模式，点击恢复实时连接' : '切到离线模式（本地回放，不再重连）'"
+            @click="toggleOfflineMode"
+          >
+            {{ streamState.status === 'offline' ? '离线模式' : '实时模式' }}
+          </button>
+
           <select id="speed" v-model.number="store.speed" aria-label="播放速度">
             <option :value="0.5">0.5×</option>
             <option :value="1">1×</option>
@@ -187,6 +199,8 @@ const {
   assetBase,
   absoluteText,
   clockText,
+  streamState,
+  toggleOfflineMode,
 } = useWaterDemo()
 
 const durationMs = computed(() => (snapshot.value as any)?.duration_ms ?? 302000)

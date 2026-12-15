@@ -54,7 +54,22 @@ export interface StreamObservation {
   source_track_id?: string
 }
 
-export type StreamStatus = 'idle' | 'connecting' | 'live' | 'offline' | 'recovering'
+/**
+ * 连接状态。
+ *
+ * 【为什么把「断线」拆成两种】
+ * · `reconnecting` —— 后端暂时不可达，客户端在按指数退避重试。
+ *   值守人员要做的是「等」，界面应显示「重连中」并标明数据暂停更新。
+ * · `offline` —— 用户**主动**切到离线模式（或本就不连后端）。
+ *   此时不再重试，本地回放照常。两者行为完全不同，不能共用一个状态。
+ */
+export type StreamStatus =
+  | 'idle'
+  | 'connecting'
+  | 'live'
+  | 'reconnecting'
+  | 'recovering'
+  | 'offline'
 
 /**
  * 告警列表 —— 前端展示用。
@@ -93,6 +108,32 @@ export const streamState = reactive({
   durationMs: 0,
   /** 最近一次错误 */
   lastError: '' as string,
+  /**
+   * 数据是否暂停更新（断线期间为 true）。
+   *
+   * 【为什么单独一个标记，而不只看 status】
+   * 界面文案与「是否停住时钟」都依赖它；
+   * 而 `recovering`（正在重同步）期间数据其实也还没恢复，
+   * 用这个布尔值表达「画面是最后一帧、不是实时」最直接。
+   */
+  paused: false as boolean,
+  /** 当前重试次数（0 = 未在重试） */
+  retry: 0,
+  /** 下一次重试的等待毫秒数 */
+  nextRetryMs: 0,
+  /** 最近一次成功连上的时刻（epoch 毫秒） */
+  connectedAtMs: 0,
+  /** 最近一次断开/重试的时刻（epoch 毫秒） */
+  disconnectedAtMs: 0,
+  /**
+   * 重连后是否还在等第一条观测。
+   *
+   * 【为什么需要】
+   * 断线期间 seq 已经前进，重连后第一条观测的 seq 必然「不连续」。
+   * 那是断开本身造成的，不是丢包 —— 恢复流程已由重连回调处理，
+   * 这个标记用来跳过那一次误报。
+   */
+  awaitingFirstAfterReconnect: false as boolean,
 })
 
 /**
@@ -108,6 +149,15 @@ export const livePositions = reactive<Record<string, StreamObservation>>({})
 
 let client: RealtimeClient | null = null
 let started = false
+/**
+ * 用户是否主动切到了离线模式。
+ *
+ * 【为什么需要一个模块级标记】
+ * 传输层的 `onStatus('offline')` 同时会在「后端不可达」和「用户主动断开」时触发，
+ * 但两者该做的事相反：前者要继续重试，后者要彻底停住。
+ * 只有调用方知道是哪一种，所以 disconnectStream 时记下来。
+ */
+let userOffline = false
 
 /** 丢包后重新拉取状态的回调 —— 由 useWaterDemo 注入 */
 let onResync: (() => Promise<void>) | null = null
@@ -157,11 +207,18 @@ export function handleStreamMessage(msg: ServerMessage): void {
   // 现在只对 observation 做严格连续性检查：
   // 观测是密集流，中间真丢一条就说明数据有缺口，必须重拉；
   // 而稀疏消息的 seq 跳跃是**正常**的。
+  //
+  // 【重连后的第一条观测不检查】
+  // 断线期间 seq 已经往前走了很远，重连后的第一条必然「不连续」——
+  // 那不是丢包，是断开本身。此时恢复流程已经由 onReconnected 负责，
+  // 再触发一次 resync 只会重复全量拉取。
   if (env.type === 'observation') {
-    if (streamState.lastSeq >= 0 && env.seq !== streamState.lastSeq + 1) {
+    if (!streamState.awaitingFirstAfterReconnect &&
+        streamState.lastSeq >= 0 && env.seq !== streamState.lastSeq + 1) {
       streamState.gapCount += 1
       void resync()
     }
+    streamState.awaitingFirstAfterReconnect = false
   }
   if (env.seq > streamState.lastSeq) {
     streamState.lastSeq = env.seq
@@ -177,7 +234,12 @@ export function handleStreamMessage(msg: ServerMessage): void {
       streamState.streamId = env.data?.stream_id ?? env.stream_id
       streamState.dataset = env.data?.dataset ?? ''
       streamState.durationMs = env.data?.duration_ms ?? 0
-      streamState.serverTimeMs = env.data?.time_ms ?? 0
+      /*
+        重连后的 hello 带服务端当前时刻与 seq —— 用它校准，避免继续用旧播放头。
+        也把 seq 对齐：断线期间 seq 已前进，不校准会把第一条观测误判成丢包。
+      */
+      streamState.serverTimeMs = env.data?.time_ms ?? streamState.serverTimeMs
+      if (env.seq > streamState.lastSeq) streamState.lastSeq = env.seq
       break
     }
     case 'tick': {
@@ -362,10 +424,15 @@ export async function resync(): Promise<void> {
       // 兜底：至少把 bundle 拉回来
       await fetchSnapshot(undefined, 0)
     }
+    // 重同步成功：数据已与后端一致，解除暂停
+    streamState.paused = false
+    streamState.lastError = ''
+    streamState.status = 'live'
   } catch (e: any) {
     streamState.lastError = `重同步失败：${e?.message || e}`
-  } finally {
-    streamState.status = 'live'
+    // 失败就退回「重连中」：数据仍是最后一帧，不能谎称已恢复
+    streamState.paused = true
+    streamState.status = userOffline ? 'offline' : 'reconnecting'
   }
 }
 
@@ -377,27 +444,97 @@ export async function resync(): Promise<void> {
 export function connectStream(dataset: string): void {
   if (started) return
   started = true
+  userOffline = false
 
   client = new RealtimeClient(
     handleStreamMessage,
-    (status) => {
-      streamState.status = status
-      if (status === 'offline') {
-        // 断线后重连时，序号会从服务端当前 seq 继续 ——
-        // 中间那段是**丢了**的，所以重连后必须重新拉状态。
-        void resync()
+    (status, info) => {
+      /*
+        【状态映射】
+        · connecting → 首次握手
+        · live       → 连上（清除暂停标记）
+        · offline（传输层）→ 这里再区分：
+          用户没主动切离线，就是「重连中」；否则是「离线」。
+      */
+      if (status === 'live') {
+        streamState.status = 'live'
+        streamState.paused = false
+        streamState.retry = 0
+        streamState.nextRetryMs = 0
+        streamState.connectedAtMs = Date.now()
+      } else if (status === 'connecting') {
+        streamState.status = streamState.paused ? 'reconnecting' : 'connecting'
+      } else {
+        // 传输层报 offline：断开即数据暂停更新
+        streamState.paused = true
+        streamState.disconnectedAtMs = Date.now()
+        streamState.retry = info?.retry ?? streamState.retry
+        streamState.nextRetryMs = info?.nextRetryMs ?? 0
+        streamState.status = userOffline ? 'offline' : 'reconnecting'
       }
+    },
+    /*
+      【重连成功 → 先校准，再接收增量】
+      断线期间前端可能落后或超前：时钟停住、航迹停在最后一帧、告警也可能变过。
+      直接继续处理增量，会出现「新观测接在旧状态上」的错位。
+      所以先 resync（拉快照 + 全量告警 + 用后端当前时刻校准播放头），
+      完成后再回到 live。
+    */
+    () => {
+      streamState.awaitingFirstAfterReconnect = true
+      void resync()
     },
   )
   client.connect(dataset, 0)
 }
 
-/** 断开流连接（页面卸载时调用）。 */
+/** 断开流连接（页面卸载或用户主动切离线时调用）。 */
 export function disconnectStream(): void {
+  userOffline = true
   client?.close()
   client = null
   started = false
-  streamState.status = 'idle'
+  streamState.status = 'offline'
+  streamState.paused = true
+  streamState.retry = 0
+  streamState.nextRetryMs = 0
+}
+
+/**
+ * 重新建立流连接（用户从离线模式切回实时时调用）。
+ */
+export function reconnectStream(dataset?: string): void {
+  const ds = dataset || streamState.dataset
+  if (!ds) return
+  userOffline = false
+  if (client) {
+    client.close()
+    client = null
+  }
+  started = false
+  streamState.paused = true
+  connectStream(ds)
+}
+
+/** 记录当前数据集名 —— 供重连时复用，避免调用方再查一次后端。 */
+export function setStreamDataset(dataset: string): void {
+  streamState.dataset = dataset
+}
+
+/**
+ * 标记「正在重连」。
+ *
+ * 【为什么给 useWaterDemo 的探测循环用】
+ * 后端未启动时还没有 WS 客户端，重连状态由 HTTP 探测循环驱动。
+ * 这里直接写 streamState，让顶栏与 WS 断线时显示一致的状态。
+ */
+export function markReconnecting(retry: number, nextRetryMs: number): void {
+  if (userOffline) return
+  streamState.status = 'reconnecting'
+  streamState.paused = true
+  streamState.retry = retry
+  streamState.nextRetryMs = nextRetryMs
+  streamState.disconnectedAtMs = Date.now()
 }
 
 /**

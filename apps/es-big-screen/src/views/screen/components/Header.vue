@@ -48,6 +48,31 @@
 
     <span class="mode-badge">实测回放</span>
 
+    <!--
+      连接状态指示灯。
+
+      【为什么放顶栏】
+      四个视图共用顶栏，而「数据是不是实时的」是所有视图都关心的前提。
+      断开时值守人员必须能一眼看出「画面停住了，不是没目标」，
+      而不是盯着最后一帧猜。
+
+      【三态 + 暂停】
+      · 已连接   绿色，正常
+      · 重连中   黄色，显示重试次数与下次等待
+      · 离线模式 灰色，用户主动断开，本地回放照常
+      断线期间额外标注「数据暂停更新」。
+    -->
+    <span
+      class="conn-badge"
+      :class="[`is-${connState.kind}`, { 'is-paused': streamState.paused && connState.kind !== 'offline' }]"
+      :title="connState.title"
+      data-conn-status
+    >
+      <i aria-hidden="true"></i>
+      <span>{{ connState.label }}</span>
+      <b v-if="connState.kind === 'reconnecting' && streamState.retry">×{{ streamState.retry }}</b>
+    </span>
+
     <!-- 告警抽屉 —— 覆盖在当前页面上，不破坏大图布局 -->
     <AlertDrawer v-model:open="drawerOpen" />
   </header>
@@ -56,7 +81,7 @@
 <script setup lang='ts'>
 import { computed, ref } from 'vue'
 import { useWaterStore } from '@/store/water'
-import { alertList, alertStats } from '@/water-security/integration/stream-client'
+import { alertList, alertStats, streamState } from '@/water-security/integration/stream-client'
 import AlertDrawer from './AlertDrawer.vue'
 
 const store = useWaterStore()
@@ -84,8 +109,120 @@ const hasCritical = computed(() =>
   alertList.some((a) => !a.acked && a.severity === 'critical'),
 )
 
+/**
+ * 连接状态 → 指示灯文案。
+ *
+ * 【为什么集中在这里算】
+ * 指示灯要在四个视图一致地表达「现在数据是不是实时的」，
+ * 文案与配色在模板外算好，模板只负责渲染。
+ */
+const connState = computed(() => {
+  const s = streamState.status
+  if (s === 'offline') {
+    return {
+      kind: 'offline' as const,
+      label: '离线模式',
+      title: '已停止实时连接，当前为本地回放，不再尝试重连',
+    }
+  }
+  if (s === 'reconnecting' || (streamState.paused && s !== 'live')) {
+    const next = streamState.nextRetryMs
+      ? `，${Math.ceil(streamState.nextRetryMs / 1000)} 秒后重试`
+      : ''
+    return {
+      kind: 'reconnecting' as const,
+      label: streamState.paused ? '数据暂停更新' : '重连中',
+      title: `与算法服务的连接已断开，正在自动重连${next}`,
+    }
+  }
+  if (s === 'recovering') {
+    return {
+      kind: 'reconnecting' as const,
+      label: '正在同步',
+      title: '已重新连上，正在从后端校准时钟、航迹与告警',
+    }
+  }
+  if (s === 'live') {
+    return {
+      kind: 'live' as const,
+      label: '已连接',
+      title: '与算法服务的实时连接正常',
+    }
+  }
+  return {
+    kind: 'idle' as const,
+    label: '正在连接',
+    title: '正在建立与算法服务的连接',
+  }
+})
+
 function setMode(m: any) {
   store.setMode(m)
   store.follow = false
 }
 </script>
+
+<style scoped>
+/*
+  连接状态指示灯。
+  mode-badge 原本占右上是「实测回放」，这里把指示灯放它左边，
+  两个徽标并排，不互相遮挡。
+*/
+.conn-badge {
+  position: absolute;
+  right: 190px;
+  top: 26px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid #24729e;
+  border-radius: 5px;
+  padding: 6px 14px;
+  background: #043a52;
+  font-size: 18px;
+  letter-spacing: 1px;
+  color: #b3d4eb;
+  z-index: 6;
+}
+.conn-badge i {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: #6b91a6;
+  box-shadow: 0 0 8px currentColor;
+}
+.conn-badge.is-live {
+  border-color: #24cde2;
+  color: #b6f7ff;
+}
+.conn-badge.is-live i {
+  background: #29e6a8;
+}
+/* 重连中：黄色，并轻微脉冲，提示「不是正常状态」 */
+.conn-badge.is-reconnecting {
+  border-color: #f3c343;
+  color: #ffe36b;
+}
+.conn-badge.is-reconnecting i {
+  background: #f3c343;
+  animation: conn-pulse 1.2s ease-in-out infinite;
+}
+.conn-badge.is-paused {
+  border-color: #ff8a4c;
+  color: #ffb98a;
+}
+.conn-badge.is-paused i {
+  background: #ff8a4c;
+}
+.conn-badge.is-offline {
+  border-color: #55707f;
+  color: #9fb6c3;
+}
+.conn-badge.is-idle i {
+  background: #6b91a6;
+}
+@keyframes conn-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.25; }
+}
+</style>

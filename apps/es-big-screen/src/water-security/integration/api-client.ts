@@ -251,8 +251,31 @@ export async function fetchSnapshot(
   return request<ScenarioBundle>(`/snapshot?${qs.toString()}`)
 }
 
-/** 仅取关联结果（关联模块专用，避免拉全量） */
-export async function fetchAssociation(
+/**
+ * 流状态 —— 重连恢复用的权威口径。
+ *
+ * 【为什么重连后先读它】
+ * WS 断开期间后端仍在推进回放。重连的 hello/tick 虽然也带时刻，
+ * 但这个接口一次给全：当前时刻、seq、是否在播放、源游标。
+ * 前端据此校准播放头，并判断是不是需要整体重拉快照。
+ */
+export interface StreamStateResponse {
+  stream_id: string
+  dataset: string
+  time_ms: number
+  duration_ms: number
+  playing: boolean
+  seq: number
+  observations_published: number
+  source_total: number
+  source_cursor: number
+}
+
+export async function fetchStreamState(): Promise<StreamStateResponse> {
+  return request<StreamStateResponse>('/stream/state')
+}
+
+/** 仅取关联结果（关联模块专用，避免拉全量） */export async function fetchAssociation(
   dataset?: string,
   t = 0,
 ): Promise<AssociationResponse> {
@@ -331,6 +354,17 @@ export class RealtimeClient {
   private closed = false
   private timer: number | null = null
   /**
+   * 退避上限（毫秒）。
+   *
+   * 【为什么 15s 封顶还要再设一个「到达上限」】
+   * 15s 只是单次等待的上限；但后端如果长时间不在，
+   * 每 15s 醒来重试一次会一直打出失败的握手日志。
+   * 这里再加一个「连续失败次数上限」：
+   * 超过之后仍保持重试（值守场景不能永久放弃），
+   * 但把间隔钉在上限，让界面稳定显示「重连中」而不是反复闪烁。
+   */
+  private static readonly MAX_DELAY_MS = 15000
+  /**
    * 最近一次握手耗时（毫秒）。
    *
    * 【为什么要单独测】
@@ -343,7 +377,19 @@ export class RealtimeClient {
 
   constructor(
     private readonly onMessage: (msg: ServerMessage) => void,
-    private readonly onStatus?: (status: 'connecting' | 'live' | 'offline') => void,
+    private readonly onStatus?: (
+      status: 'connecting' | 'live' | 'offline',
+      info?: { retry: number; nextRetryMs: number },
+    ) => void,
+    /**
+     * 重连成功回调 —— 仅在「曾经连上过、之后断开又连上」时触发。
+     *
+     * 【为什么与 onStatus('live') 分开】
+     * 首次连接成功不需要「恢复」动作（初始状态本来就是空）；
+     * 断线后重新连上才需要重拉快照、校准时钟、同步告警。
+     * 两者混在一起会导致首连时多做一次无谓的全量拉取。
+     */
+    private readonly onReconnected?: () => void,
   ) {}
 
   connect(dataset: string, timeMs = 0): void {
@@ -362,9 +408,16 @@ export class RealtimeClient {
     }
 
     this.ws.onopen = () => {
+      /*
+        【重连成功的判定】
+        `retry > 0` 说明这是退避重试后的连接（或曾经断开过），
+        而不是首次连接。只有这时才需要「恢复」动作。
+      */
+      const wasReconnect = this.retry > 0
       this.retry = 0
       this.handshakeMs = Math.round((performance.now() - t0) * 100) / 100
       this.onStatus?.('live')
+      if (wasReconnect) this.onReconnected?.()
     }
     this.ws.onmessage = (ev) => {
       try {
@@ -387,8 +440,12 @@ export class RealtimeClient {
   private scheduleRetry(dataset: string, timeMs: number): void {
     if (this.closed) return
     this.retry += 1
-    const delay = Math.min(15000, 1000 * 2 ** (this.retry - 1))
+    const delay = Math.min(
+      RealtimeClient.MAX_DELAY_MS,
+      1000 * 2 ** (this.retry - 1),
+    )
     if (this.timer) window.clearTimeout(this.timer)
+    this.onStatus?.('offline', { retry: this.retry, nextRetryMs: delay })
     this.timer = window.setTimeout(() => this.connect(dataset, timeMs), delay)
   }
 
@@ -399,8 +456,14 @@ export class RealtimeClient {
   }
 
   close(): void {
+    /*
+      【手动关闭 = 用户主动离开，不再重试】
+      `closed` 置位后，`onclose` 与 `scheduleRetry` 都会直接返回。
+      这是「主动切离线模式」能真正停住重连的关键。
+    */
     this.closed = true
     if (this.timer) window.clearTimeout(this.timer)
+    this.timer = null
     this.ws?.close()
     this.ws = null
   }

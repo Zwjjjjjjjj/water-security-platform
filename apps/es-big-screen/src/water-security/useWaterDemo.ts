@@ -6,13 +6,17 @@ import {
   API_UNAVAILABLE_MSG,
   fetchHealth,
   fetchSnapshot,
+  fetchStreamState,
 } from '@/water-security/integration/api-client'
 import { adaptBundle } from '@/water-security/integration/store-adapter'
 import {
   connectStream,
   disconnectStream,
   loadAlerts,
+  markReconnecting,
+  reconnectStream,
   setResyncHandler,
+  setStreamDataset,
   streamState,
 } from '@/water-security/integration/stream-client'
 import {
@@ -50,6 +54,17 @@ function loop(now: number) {
   if (prevTs && activeStore?.playing && dataRef.value) {
     if (activeStore.timelineMode === 'live') {
       /* ---------- 实时监控：播放头跟着墙钟走 ---------- */
+      /*
+        【断线期间停住播放头】
+        实时监控的语义是「画面跟着后端回放走」。
+        连接断开时后端不再推数据，若播放头继续按墙钟前移，
+        画面会走到没有数据的空白处、看起来像卡死或乱跳。
+        所以断线（paused）时保持当前位置，恢复后再由 resync 校准。
+      */
+      if (streamState.paused) {
+        prevTs = now
+        return
+      }
       const next = liveDataMs(anchorEpochMs, anchorDataMs, Date.now(), activeStore.direction)
       activeStore.time_ms = next
       /* 锚点跟随，避免长时间运行后累积漂移 */
@@ -108,11 +123,18 @@ function releaseLoop() {
  * · `VITE_USE_API=0` —— 读 `public/water-security/data/*.json` 静态文件
  *   （离线演示 / 后端未部署时使用）。
  *
- * 【失败不静默降级】
- * API 模式下若后端不可用，**直接报错**并显示「算法服务不可用」，
- * 绝不偷偷退回静态数据 —— 那等于把两套算法的口径混在一起，
- * 界面上的「已确认/待确认」就不可信了。
- * （若确实需要离线演示，请显式设 `VITE_USE_API=0`。）
+ * 【后端不可用时：显式状态 + 后台重试，而不是空白报错】
+ *
+ * 原先 API 模式下后端不可用会直接抛错，页面停在「算法服务不可用」，
+ * 必须手动刷新才能接入。但值守场景里「先开页面、后起后端」很常见，
+ * 所以现在改成：
+ *   1. 先用**本地回放数据**兜底，让页面能正常渲染；
+ *   2. 顶栏显示「重连中」（`streamState` 由重试循环驱动）；
+ *   3. 后台按指数退避反复探测 `/health`，一旦后端就绪就自动接入流式回放，
+ *      无需刷新。
+ *
+ * 仍然不静默：接入后以**后端**数据为准，本地兜底只是过渡。
+ * （若确实需要纯离线演示，请显式设 `VITE_USE_API=0`。）
  */
 async function ensureData(assetBase: string): Promise<any> {
   if (cached) return cached
@@ -126,32 +148,38 @@ async function ensureData(assetBase: string): Promise<any> {
       }
 
       /* ---- API 模式 ---- */
-      const health = await fetchHealth()
-      if (!health.default_dataset) {
-        throw new Error(`${API_UNAVAILABLE_MSG}：后端未发现任何可用数据集`)
-      }
-      const bundle = await fetchSnapshot(health.default_dataset, 0)
-
-      /**
-       * 【时基统一 —— 必须在这里做，且必须在渲染任何绝对时间之前】
-       *
-       * 后端的 `meta.time_base_epoch_s` 是**权威时基**
-       * （源自 `config/datasets/{dataset}/calibration.json`）。
-       * 前端原先用本地常量按**浏览器本地时区**解析，
-       * 与后端按 UTC 的解读差 8 小时。
-       *
-       * 必须在 `adaptBundle` 之后、任何 `dataMsToEpoch` 调用之前设置，
-       * 否则首帧算出来的绝对时间就是错的。
-       */
-      setTimeBase(bundle.meta?.time_base_epoch_s)
-
-      const d = adaptBundle(bundle)
-      cached = d
-      dataRef.value = d
+      const d = await loadFromBackend()
       return d
     })()
   }
   return loading
+}
+
+/** 从后端拉一次完整状态（健康检查 → 快照 → 时基 → 适配）。 */
+async function loadFromBackend(): Promise<any> {
+  const health = await fetchHealth()
+  if (!health.default_dataset) {
+    throw new Error(`${API_UNAVAILABLE_MSG}：后端未发现任何可用数据集`)
+  }
+  const bundle = await fetchSnapshot(health.default_dataset, 0)
+
+  /**
+   * 【时基统一 —— 必须在这里做，且必须在渲染任何绝对时间之前】
+   *
+   * 后端的 `meta.time_base_epoch_s` 是**权威时基**
+   * （源自 `config/datasets/{dataset}/calibration.json`）。
+   * 前端原先用本地常量按**浏览器本地时区**解析，
+   * 与后端按 UTC 的解读差 8 小时。
+   *
+   * 必须在 `adaptBundle` 之后、任何 `dataMsToEpoch` 调用之前设置，
+   * 否则首帧算出来的绝对时间就是错的。
+   */
+  setTimeBase(bundle.meta?.time_base_epoch_s)
+
+  const d = adaptBundle(bundle)
+  cached = d
+  dataRef.value = d
+  return d
 }
 
 /**
@@ -172,17 +200,43 @@ async function resyncState(): Promise<void> {
   if (!health.default_dataset) {
     throw new Error(`${API_UNAVAILABLE_MSG}：后端未发现任何可用数据集`)
   }
-  const bundle = await fetchSnapshot(health.default_dataset, 0)
+  /*
+    【先读后端权威状态，再拉快照】
+    断线期间后端仍在推进回放，前端不知道它走到了哪。
+    `/stream/state` 一次给全：当前时刻、seq、是否在播放。
+    用它的时刻去拉快照，画面才与后端一致；同时把 seq 对齐，
+    避免重连后第一条观测被误判为丢包。
+  */
+  const state = await fetchStreamState().catch(() => null)
+  const nowMs = state?.time_ms ?? streamState.serverTimeMs ?? 0
+  if (state) {
+    streamState.serverTimeMs = state.time_ms
+    streamState.streamId = state.stream_id
+    streamState.dataset = state.dataset
+    streamState.durationMs = state.duration_ms
+    if (state.seq >= 0) streamState.lastSeq = state.seq
+  }
+  const bundle = await fetchSnapshot(health.default_dataset, nowMs)
   setTimeBase(bundle.meta?.time_base_epoch_s)
   const d = adaptBundle(bundle)
   cached = d
   dataRef.value = d
+  /*
+    【用后端当前时刻校准实时锚点】
+    实时播放头 = liveDataMs(anchorEpochMs, anchorDataMs, now, direction)。
+    把锚点重设为「现在 ↔ 后端当前时刻」，
+    恢复后的播放头即从后端当前位置继续，而不是从断线前的旧位置。
+  */
+  anchorEpochMs = Date.now()
+  anchorDataMs = nowMs
+  if (activeStore) activeStore.time_ms = nowMs
   /**
    * 告警也要重新拉。
    *
    * 【为什么】
    * seq 缺口意味着中间的消息丢了 —— 里面可能就有告警。
    * 只重拉 bundle 的话，丢掉的告警永远补不回来。
+   * 全量合并会保留已确认状态（服务端为准），所以确认过的不会丢。
    */
   await loadAlerts(health.default_dataset)
 }
@@ -270,68 +324,62 @@ export function useWaterDemo() {
     heartbeatTimer = window.setInterval(() => {
       heartbeat.value = Date.now()
     }, 1000)
+    let bootstrappedFromLocal = false
     try {
       await ensureData(assetBase)
-      ready.value = true
-      /**
-       * 默认进入实时监控。
-       *
-       * 【为什么初始位置是 0 而不是末端】
-       * 实时监控是**持续滚动**的监控回放：
-       * 播放头从数据集开头开始，随墙钟一秒一秒往前走，
-       * 走完 302 s 自动从头再来一轮 —— 画面永远在动。
-       *
-       * 若从末端起步，`liveDataMs` 的取模会立刻把它绕回 0，
-       * 看起来就是「刚打开就跳一下」。
-       */
-      store.timelineMode = 'live'
-      store.time_ms = 0
-      anchorEpochMs = Date.now()
-      anchorDataMs = 0
-      store.playing = true
-
-      /**
-       * 建立流式回放连接（M8）。
-       *
-       * 【为什么放在数据加载成功之后】
-       * WS 推来的观测是对**当前状态**的增量描述。
-       * 若在 bundle 还没到位时就连上，观测会先于基础数据到达，
-       * 前端得处理「有增量、没有底图」的中间态 —— 多余的复杂度。
-       * 先有底图，再接增量，顺序上更干净。
-       *
-       * 【为什么离线模式不连】
-       * `VITE_USE_API=0` 时后端不存在，连了只会一直重连刷错误。
-       */
-      if (USE_API) {
-        setResyncHandler(resyncState)
-        const health = await fetchHealth()
-        if (health.default_dataset) {
-          /**
-           * 拉取告警全量 —— 必须在连 WS **之前**。
-           *
-           * 【为什么顺序重要】
-           * WS 连上后，服务端可能**立刻**推一条新告警。
-           * 如果先连 WS、后拉全量，那么：
-           *   1. WS 推来告警 A（增量）
-           *   2. 拉全量返回 [A, B]（服务端此时的状态）
-           * 全量覆盖增量 → 结果一致，没问题。
-           *
-           * 但反过来（先拉全量、后连 WS）：
-           *   1. 拉全量返回 [A]
-           *   2. WS 推来告警 B
-           * 结果也是 [A, B]，没问题。
-           *
-           * 真正的风险是**并发**：拉全量的请求还在路上时，
-           * WS 已经推了新告警。若全量响应比 WS 消息**晚**到，
-           * 覆盖掉刚推来的那条 —— 告警就丢了。
-           * 先拉后连 + 去重合并 → 彻底规避。
-           */
-          await loadAlerts(health.default_dataset)
-          connectStream(health.default_dataset)
-        }
-      }
     } catch (e: any) {
-      error.value = e?.message || String(e)
+      /*
+        【后端未启动时打开页面】
+        不把页面停在报错上：用本地数据先渲染，
+        顶栏交给 tryStartRealtime 显示「重连中」，后台继续探测。
+      */
+      if (!USE_API) {
+        error.value = e?.message || String(e)
+        return
+      }
+      try {
+        const d = await loadDemoData(assetBase)
+        cached = d
+        dataRef.value = d
+        bootstrappedFromLocal = true
+      } catch (e2: any) {
+        error.value = e2?.message || String(e2)
+        return
+      }
+    }
+    ready.value = true
+    /**
+     * 默认进入实时监控。
+     *
+     * 【为什么初始位置是 0 而不是末端】
+     * 实时监控是**持续滚动**的监控回放：
+     * 播放头从数据集开头开始，随墙钟一秒一秒往前走，
+     * 走完 302 s 自动从头再来一轮 —— 画面永远在动。
+     *
+     * 若从末端起步，`liveDataMs` 的取模会立刻把它绕回 0，
+     * 看起来就是「刚打开就跳一下」。
+     */
+    store.timelineMode = 'live'
+    store.time_ms = 0
+    anchorEpochMs = Date.now()
+    anchorDataMs = 0
+    store.playing = true
+
+    /**
+     * 建立流式回放连接（M8）。
+     *
+     * 【为什么放在数据加载成功之后】
+     * WS 推来的观测是对**当前状态**的增量描述。
+     * 若在 bundle 还没到位时就连上，观测会先于基础数据到达，
+     * 前端得处理「有增量、没有底图」的中间态 —— 多余的复杂度。
+     * 先有底图，再接增量，顺序上更干净。
+     *
+     * 【为什么离线模式不连】
+     * `VITE_USE_API=0` 时后端不存在，连了只会一直重连刷错误。
+     */
+    if (USE_API) {
+      setResyncHandler(resyncState)
+      void tryStartRealtime(bootstrappedFromLocal)
     }
   })
   onBeforeUnmount(() => {
@@ -340,13 +388,79 @@ export function useWaterDemo() {
       clearInterval(heartbeatTimer)
       heartbeatTimer = 0
     }
+    if (probeTimer) {
+      window.clearTimeout(probeTimer)
+      probeTimer = 0
+    }
     if (USE_API) {
       disconnectStream()
     }
   })
 
-  function seek(t: number) {
-    if (!dataRef.value) { store.setTime(t); return }
+  /**
+   * 尝试接入实时流。
+   *
+   * 【为什么不成功也不放弃】
+   * 后端可能还没启动（场景 1）。此时：
+   *   · 界面已经在用本地兜底数据渲染；
+   *   · 顶栏显示「重连中」；
+   *   · 后台按指数退避继续探测，一旦就绪自动接入，无需刷新。
+   *
+   * @param fromLocal 是否正处于本地兜底状态（接入成功后要用后端数据替换）
+   */
+  let probeTimer = 0
+  let probeRetry = 0
+  async function tryStartRealtime(fromLocal: boolean): Promise<void> {
+    // 用户已主动切离线：探测循环不再把连接拉起
+    if (streamState.status === 'offline') return
+    try {
+      const health = await fetchHealth()
+      if (!health.default_dataset) throw new Error('尚未发现可用数据集')
+      if (fromLocal) {
+        /*
+          本地兜底 → 后端：整体换成后端快照，并把播放头对齐后端当前时刻。
+          先拉告警再连 WS（理由见「先拉后连」的说明）。
+        */
+        const state = await fetchStreamState().catch(() => null)
+        await loadFromBackend()
+        anchorEpochMs = Date.now()
+        anchorDataMs = state?.time_ms ?? 0
+        store.time_ms = anchorDataMs
+      }
+      await loadAlerts(health.default_dataset)
+      setStreamDataset(health.default_dataset)
+      connectStream(health.default_dataset)
+      probeRetry = 0
+    } catch {
+      if (probeTimer) window.clearTimeout(probeTimer)
+      probeRetry += 1
+      const delay = Math.min(15000, 1000 * 2 ** (probeRetry - 1))
+      // 让顶栏在这次探测窗口里显示重连中
+      markReconnecting(probeRetry, delay)
+      probeTimer = window.setTimeout(() => {
+        probeTimer = 0
+        void tryStartRealtime(fromLocal)
+      }, delay)
+    }
+  }
+
+  /**
+   * 主动切换「实时 / 离线模式」。
+   *
+   * 【为什么不是简单的 connect/disconnect】
+   * 切到离线 = 停止接收实时增量、停止重试，但**本地回放照常**。
+   * 切回实时 = 重新连 WS，并由重连后的 resync 校准状态。
+   */
+  function toggleOfflineMode() {
+    if (!USE_API) return
+    if (streamState.status === 'offline') {
+      reconnectStream()
+    } else {
+      disconnectStream()
+    }
+  }
+
+  function seek(t: number) {    if (!dataRef.value) { store.setTime(t); return }
     const ct = clampTime(dataRef.value, t)
     if (store.scripted) {
       const s = getScriptedState(dataRef.value, ct)
@@ -414,6 +528,7 @@ export function useWaterDemo() {
     shortText,
     offsetText,
     resyncAnchor,
+    toggleOfflineMode,
     /**
      * 流式回放状态 —— 供界面显示「实时回放」徽标与延迟指标。
      *
