@@ -221,18 +221,31 @@ const donutSegments = computed(() => {
  */
 const INGEST_WINDOW_MS = 30000
 const ingestBars = computed(() => {
-  const tracks: any[] = props.data?.tracks ?? props.snapshot?.source_tracks ?? []
+  /*
+    【数据形状】data.tracks 是 { items: [...] }（适配层输出），不是数组。
+    直接 for...of 迭代对象会抛异常，导致整页白屏。
+  */
+  const tracks: any[] = props.data?.tracks?.items ?? props.snapshot?.source_tracks ?? []
   const devKind = new Map<string, string>()
   for (const d of devices.value) devKind.set(d.source_id, d.kind)
   const windows = Math.max(1, Math.ceil((props.durationMs || DATASET_DURATION_MS) / INGEST_WINDOW_MS))
   const radar = new Array(windows).fill(0)
   const sonar = new Array(windows).fill(0)
+  /*
+    【计数口径】每条 track item 含 source_tracks[].samples（按源切分的点迹）。
+    统计的是「源观测点条数」，不是目标数：
+    窗口内每个样本点计 1，按 source_id 的 kind 归入雷达/声纳。
+  */
   for (const tr of tracks) {
-    const t = tr.time_ms ?? tr.t_ms ?? 0
-    const idx = Math.min(windows - 1, Math.floor(t / INGEST_WINDOW_MS))
-    const kind = devKind.get(tr.source_id) ?? tr.kind ?? ''
-    if (kind === 'sonar') sonar[idx] += 1
-    else radar[idx] += 1
+    for (const st of tr.source_tracks || []) {
+      const kind = devKind.get(st.source_id) ?? ''
+      for (const smp of st.samples || []) {
+        const t = smp.time_ms ?? smp.t_ms ?? 0
+        const idx = Math.min(windows - 1, Math.floor(t / INGEST_WINDOW_MS))
+        if (kind === 'sonar') sonar[idx] += 1
+        else if (kind === 'radar' || kind === 'ais') radar[idx] += 1
+      }
+    }
   }
   const maxV = Math.max(1, ...radar, ...sonar)
   return { radar, sonar, maxV, unit: '点/30s' }
