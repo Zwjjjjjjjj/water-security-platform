@@ -280,7 +280,7 @@ const eoFrame = computed<string | null>(() => {
 
 /** 事件按时间倒序，只显示已发生的（不显示未来） */
 const recentEvents = computed<any[]>(() =>
-  (props.data?.events ?? [])
+  (props.data?.events?.items ?? [])
     .filter((e: any) => (e.time_ms ?? 0) <= props.timeMs)
     .slice()
     .sort((a: any, b: any) => (b.time_ms ?? 0) - (a.time_ms ?? 0))
