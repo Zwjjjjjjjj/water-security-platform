@@ -25,7 +25,8 @@ import { useWaterStore } from '@/store/water'
 import { streamState } from '@/water-security/integration/stream-client'
 import { dataMsToEpoch, formatClock, DATASET_DURATION_MS } from '@/water-security/integration/live-clock'
 import OverviewBoard from './OverviewBoard.vue'
-import HarborScene3D from './HarborScene3D.vue'
+import ChartScene from './ChartScene.vue'
+import ChartSceneV2 from './ChartSceneV2.vue'
 
 const props = defineProps<{
   /** 原始全量数据 */
@@ -279,7 +280,7 @@ const eoFrame = computed<string | null>(() => {
 
 /** 事件按时间倒序，只显示已发生的（不显示未来） */
 const recentEvents = computed<any[]>(() =>
-  (props.data?.events?.items ?? [])
+  (props.data?.events ?? [])
     .filter((e: any) => (e.time_ms ?? 0) <= props.timeMs)
     .slice()
     .sort((a: any, b: any) => (b.time_ms ?? 0) - (a.time_ms ?? 0))
@@ -340,7 +341,9 @@ function goto(mode: string) {
   store.setMode(mode as any)
 }
 
-/** 场景版本 V1 / V2（三维场景内已固定，不再暴露切换） */
+/** 场景版本 V1 / V2 */
+const sceneV2 = ref(true)
+const sceneComp = computed(() => (sceneV2.value ? ChartSceneV2 : ChartScene))
 
 const connLabel = computed(() => {
   const s = streamState.status
@@ -359,17 +362,17 @@ const connKind = computed(() => {
 
 <template>
   <div class="harbor-stage" :style="designStyle">
-    <!-- 全幅三维场景（底层） -->
+    <!-- 全幅场景（底层） -->
     <div class="harbor-scene">
-      <HarborScene3D
-        :data="data"
-        :time-ms="timeMs"
-        :duration-ms="durationMs"
-        :selected-target-id="selectedTargetId"
+      <component
+        :is="sceneComp"
+        :snapshot="snapshot"
+        :selected-target-id="selectedTargetId ?? undefined"
+        :layers="store.layers"
+        :track-highlight-id="store.trackHighlightId ?? undefined"
         :follow="store.follow"
         :paused="!store.playing"
-        :layers="store.layers"
-        :fence="layerFence"
+        :mode="store.mode"
         @select-target="emit('select-target', $event)"
       />
     </div>
@@ -388,6 +391,7 @@ const connKind = computed(() => {
       <div class="harbor-header-right">
         <span class="conn" :class="'is-' + connKind" data-conn-status><i />{{ connLabel }}</span>
         <button class="hdr-btn" @click="detailOpen = true">算法详情</button>
+        <button class="hdr-btn" @click="sceneV2 = !sceneV2">场景 {{ sceneV2 ? 'V2' : 'V1' }}</button>
       </div>
     </header>
 
@@ -474,15 +478,7 @@ const connKind = computed(() => {
         <h2>光电监控<span class="eo-id">E01</span></h2>
         <div class="eo-window">
           <img v-if="eoFrame" :src="eoFrame" alt="光电帧" />
-          <div v-else class="eo-empty">
-            <svg viewBox="0 0 300 130" aria-hidden="true">
-              <rect x="6" y="6" width="288" height="118" fill="none" stroke="rgba(8,184,232,.22)" />
-              <path d="M6 40h288M6 70h288M6 100h288" stroke="rgba(8,184,232,.1)" />
-              <circle cx="150" cy="65" r="24" fill="none" stroke="rgba(8,248,248,.35)" />
-              <path d="M150 41v-8M150 97v-8M126 65h-8M182 65h-8" stroke="rgba(8,248,248,.35)" />
-            </svg>
-            <span>当前时刻无光电帧</span>
-          </div>
+          <div v-else class="empty">当前时刻无光电帧</div>
           <span class="eo-corner tl" /><span class="eo-corner tr" />
           <span class="eo-corner bl" /><span class="eo-corner br" />
           <span class="eo-tag">{{ relNow }} · 回放</span>
@@ -568,17 +564,16 @@ const connKind = computed(() => {
   position: relative;
   transform-origin: top left;
   transform: scale(var(--k, 1));
-  background: transparent;
+  background: #041c34;
   overflow: hidden;
   color: #eaf6ff;
 }
-.harbor-scene { position: absolute; inset: 0; }
+.harbor-scene { position: absolute; inset: 48px 0 67px; }
 
 /* ---- 顶栏 ---- */
 .harbor-header {
   position: absolute; left: 0; top: 0; width: 1672px; height: 48px;
-  display: flex; align-items: center;
-  background: linear-gradient(180deg, rgba(4,28,52,.88) 0%, rgba(4,28,52,.35) 70%, transparent 100%);
+  display: flex; align-items: center; background: #041c34;
 }
 .harbor-header h1 {
   margin: 0 0 0 45px; font-size: 26px; font-weight: 500; letter-spacing: 2px; color: #eaf6ff;
@@ -618,9 +613,7 @@ const connKind = computed(() => {
   position: relative; box-sizing: border-box;
   background: rgba(4, 44, 76, 0.10);
   padding: 8px 12px 10px;
-  font-size: 16px;
-  color: #eaf6ff;
-  text-shadow: 0 1px 3px rgba(0, 12, 26, 0.85);
+  font-size: 15px;
 }
 .hp::before, .hp::after {
   content: ''; position: absolute; width: 14px; height: 14px; pointer-events: none;
@@ -628,11 +621,11 @@ const connKind = computed(() => {
 .hp::before { left: 0; top: 0; border-left: 1px solid #08f8f8; border-top: 1px solid #08f8f8; }
 .hp::after { right: 0; bottom: 0; border-right: 1px solid #08f8f8; border-bottom: 1px solid #08f8f8; }
 .hp h2 {
-  margin: 0 0 6px; font-size: 19px; font-weight: 500; color: #eafaff;
+  margin: 0 0 6px; font-size: 17px; font-weight: 500; color: #dff7ff;
   display: flex; align-items: center; gap: 8px;
 }
 .hp h2::before { content: ''; width: 4px; height: 18px; background: #08f8f8; }
-.hp h2 small { font-size: 13px; color: #8fb9cc; font-weight: 400; }
+.hp h2 small { font-size: 12px; color: #6f97aa; font-weight: 400; }
 
 /* 各块高度按参考图 */
 .hp-devices { height: 200px; }
@@ -692,18 +685,11 @@ const connKind = computed(() => {
 
 /* 光电 */
 .eo-window {
-  position: relative; width: 100%; aspect-ratio: 16 / 7; background:
-    radial-gradient(ellipse at 50% 45%, rgba(16, 90, 130, .55), rgba(2, 19, 31, .9) 70%),
-    repeating-linear-gradient(0deg, rgba(8, 184, 232, .05) 0 2px, transparent 2px 4px);
+  position: relative; width: 100%; aspect-ratio: 16 / 7; background: #02131f;
   border: 1px solid #14506e; display: flex; align-items: center; justify-content: center;
   overflow: hidden;
 }
 .eo-window img { width: 100%; height: 100%; object-fit: cover; }
-.eo-empty {
-  position: absolute; inset: 0; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; gap: 4px; color: #8fc8dd; font-size: 13px;
-}
-.eo-empty svg { width: 92%; height: 82%; }
 .eo-corner { position: absolute; width: 12px; height: 12px; border-color: #f8d828; }
 .eo-corner.tl { left: 4px; top: 4px; border-left: 2px solid; border-top: 2px solid; }
 .eo-corner.tr { right: 4px; top: 4px; border-right: 2px solid; border-top: 2px solid; }
@@ -715,8 +701,8 @@ const connKind = computed(() => {
 /* 事件 */
 .hp-events ul { list-style: none; margin: 0; padding: 0; }
 .hp-events li {
-  display: flex; gap: 8px; align-items: baseline; font-size: 14px; padding: 5px 2px;
-  border-bottom: 1px solid rgba(20, 80, 110, .5); cursor: pointer; color: #dff3fb;
+  display: flex; gap: 8px; align-items: baseline; font-size: 13px; padding: 4px 2px;
+  border-bottom: 1px solid rgba(20, 80, 110, .5); cursor: pointer;
 }
 .hp-events li:hover { background: rgba(8, 248, 248, .08); }
 .hp-events time { color: #6f97aa; font-variant-numeric: tabular-nums; }
@@ -727,7 +713,7 @@ const connKind = computed(() => {
 .detail-id { margin-left: auto; color: #f8d828; font-size: 15px; }
 .detail-name { margin: 0 0 8px; color: #bfe0ec; font-size: 14px; }
 .detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
-.detail-grid small { display: block; color: #8fb9cc; font-size: 13px; }
+.detail-grid small { display: block; color: #6f97aa; font-size: 12px; }
 .detail-grid b { font-size: 16px; font-weight: 500; }
 
 /* 图层 */
@@ -739,7 +725,7 @@ const connKind = computed(() => {
 .harbor-footer {
   position: absolute; left: 0; bottom: 0; width: 1672px; height: 67px;
   display: flex; align-items: center; gap: 14px; padding: 0 24px; box-sizing: border-box;
-  background: linear-gradient(0deg, rgba(4,28,52,.9) 0%, rgba(4,28,52,.4) 75%, transparent 100%);
+  background: #041c34;
 }
 .ft-btn {
   height: 38px; min-width: 137px; background: #06283f; color: #9fc3d2;
@@ -769,5 +755,5 @@ const connKind = computed(() => {
   padding: 5px 12px; cursor: pointer;
 }
 
-.empty { color: #9fc3d2; font-size: 13px; padding: 6px 2px; }
+.empty { color: #6f97aa; font-size: 13px; padding: 6px 2px; }
 </style>

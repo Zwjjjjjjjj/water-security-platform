@@ -4,19 +4,9 @@
       <div class="world-viewport">
         <div id="world">
           <!-- 场景版本切换：V1 = 2.5D 手绘底图版（保留）；V2 = 写实航拍正俯视版 -->
-          <!-- 「综合态势」页：四模块工作总览（数据标准化 / 时空对齐 / 航迹关联 / 目标识别） -->
-          <OverviewBoard
-            v-if="snapshot && store.mode === 'overview'"
-            :data="data"
-            :time-ms="store.time_ms"
-            :duration-ms="durationMs"
-            :asset-base="assetBase"
-            :selected-target-id="store.selectedTargetId"
-            @select-target="onOverviewSelect"
-          />
-          <!-- 「水面监视」页：独立全屏三维数字孪生工作台（自带单套顶栏/侧栏/回放栏） -->
+          <!-- 「综合态势」页：港区数字孪生工作台（八面板 + 全幅场景） -->
           <HarborTwinBoard
-            v-if="snapshot && store.mode === 'surface'"
+            v-if="snapshot && store.mode === 'overview'"
             ref="harborRef"
             :data="data"
             :time-ms="store.time_ms"
@@ -46,7 +36,7 @@
           <div v-else class="ws-loading">场景加载中…</div>
         </div>
       </div>
-      <Header v-if="store.mode !== 'surface'" />
+      <Header />
 
       <!--
         以下四块（左右侧栏、场景注记、底部操作条与时间进度条）
@@ -54,7 +44,7 @@
         「综合态势」与「系统管理」是整页工作台，
         保留它们会压住内容、让画面显脏 —— 所以按模式整体隐藏。
       -->
-      <template v-if="!isFullPageMode && store.mode !== 'surface'">
+      <template v-if="!isFullPageMode">
         <aside class="left-column">
           <Left />
         </aside>
@@ -240,7 +230,7 @@ const dateText = computed(() => absoluteText.value.slice(0, 10))
  * 所以这两种页面**整页独占**：隐藏左右栏、场景注记、
  * 操作条与回放条，让内容铺满页头以下的空间。
  */
-const isFullPageMode = computed(() => store.mode === 'overview' || store.mode === 'replay' || store.mode === 'surface')
+const isFullPageMode = computed(() => store.mode === 'overview' || store.mode === 'replay')
 
 /** 供 CSS 使用的模式类名 */
 const screenModeClass = computed(() => ({
@@ -308,7 +298,7 @@ function onOverviewSelect(id: string | null) {
 }
 
 /**
- * 水面监视页的尺寸与跳转接线。
+ * 综合态势页的尺寸与跳转接线。
  *
  * · 尺寸：HarborTwinBoard 用 1672×941 设计坐标，
  *   需要知道 #screen 实际多大才能算缩放系数 --k。
@@ -320,7 +310,7 @@ function syncHarborViewport() {
   if (el) harborRef.value?.setViewport?.(el.clientWidth, el.clientHeight)
 }
 watchEffect(() => {
-  if (store.mode === 'surface') {
+  if (store.mode === 'overview') {
     nextTick(syncHarborViewport)
     harborRef.value?.setSeekHandler?.(seek)
   }
@@ -399,10 +389,5 @@ function toggleSceneVersion() {
      这里必须用 112 而不是 105，
      否则页头那条青色底线会横穿到内容区顶部 —— 就是截图里那条「横线」。 */
   inset: 112px 0 0 0;
-}
-
-/* 水面监视：独立全屏布局，自带单套顶栏/侧栏/回放栏，不占公共页头高度 */
-#screen.is-fullpage.is-mode-surface .world-viewport {
-  inset: 0;
 }
 </style>
