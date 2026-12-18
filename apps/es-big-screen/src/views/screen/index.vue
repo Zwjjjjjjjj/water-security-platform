@@ -4,16 +4,14 @@
       <div class="world-viewport">
         <div id="world">
           <!-- 场景版本切换：V1 = 2.5D 手绘底图版（保留）；V2 = 写实航拍正俯视版 -->
-          <!-- 「综合态势」页：港区数字孪生工作台（八面板 + 全幅场景） -->
-          <HarborTwinBoard
+          <!-- 「综合态势」页：四模块工作总览（数据标准化 / 时空对齐 / 航迹关联 / 目标识别） -->
+          <OverviewBoard
             v-if="snapshot && store.mode === 'overview'"
-            ref="harborRef"
             :data="data"
             :time-ms="store.time_ms"
             :duration-ms="durationMs"
             :asset-base="assetBase"
             :selected-target-id="store.selectedTargetId"
-            :snapshot="snapshot"
             @select-target="onOverviewSelect"
           />
           <!-- 「系统管理」页签：整页替换主场景 -->
@@ -178,13 +176,12 @@
 </template>
 
 <script setup lang='ts'>
-import { computed, ref, nextTick, watchEffect } from 'vue'
+import { computed, ref } from 'vue'
 import Header from './components/Header.vue'
 import Left from './components/left/index.vue'
 import Right from './components/right/index.vue'
 import SystemManagement from './components/SystemManagement.vue'
 import OverviewBoard from '@/water-security/integration/OverviewBoard.vue'
-import HarborTwinBoard from '@/water-security/integration/HarborTwinBoard.vue'
 import ChartScene from '@/water-security/integration/ChartScene.vue'
 import ChartSceneV2 from '@/water-security/integration/ChartSceneV2.vue'
 import { useResize } from '@/utils/useResize'
@@ -296,26 +293,6 @@ function onOverviewSelect(id: string | null) {
   }
   store.select(id)
 }
-
-/**
- * 综合态势页的尺寸与跳转接线。
- *
- * · 尺寸：HarborTwinBoard 用 1672×941 设计坐标，
- *   需要知道 #screen 实际多大才能算缩放系数 --k。
- * · 跳转：底栏拖动、事件记录点击都要驱动同一个 seek。
- */
-const harborRef = ref<any>(null)
-function syncHarborViewport() {
-  const el = document.getElementById('screen')
-  if (el) harborRef.value?.setViewport?.(el.clientWidth, el.clientHeight)
-}
-watchEffect(() => {
-  if (store.mode === 'overview') {
-    nextTick(syncHarborViewport)
-    harborRef.value?.setSeekHandler?.(seek)
-  }
-})
-window.addEventListener('resize', syncHarborViewport)
 
 /**
  * 场景版本切换。
